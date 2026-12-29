@@ -1,0 +1,352 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Poneglyph</title>
+  <link rel="icon" type="image/svg+xml" href="/static/favicon.svg?v=2" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link
+    href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=Newsreader:opsz,wght@6..72,400;6..72,500;6..72,600&display=swap"
+    rel="stylesheet"
+  />
+  <link rel="stylesheet" href="/static/styles.css?v=15" />
+  <script src="https://cdn.jsdelivr.net/npm/marked/marked.min.js"></script>
+</head>
+<body>
+  <div class="app-shell is-empty">
+    <div id="sidebarBackdrop" class="backdrop hidden"></div>
+
+    <!-- LEFT SIDEBAR (Claude-inspired) -->
+    <aside id="sidebar" class="sidebar">
+      <div class="sidebar-header">
+        <button type="button" id="sidebarCollapseBtn" class="icon-btn" title="Toggle sidebar" aria-label="Toggle sidebar">
+          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+            <rect x="3" y="3" width="18" height="18" rx="2"/>
+            <line x1="9" y1="3" x2="9" y2="21"/>
+          </svg>
+        </button>
+        <img src="/static/logo.svg?v=2" alt="Poneglyph" width="22" height="22" style="flex-shrink: 0; display: block;" />
+        <span class="brand-wordmark">Poneglyph</span>
+      </div>
+
+      <nav class="sidebar-nav">
+        <button type="button" id="newThreadBtn" class="nav-item nav-new">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+            <line x1="12" y1="5" x2="12" y2="19"/>
+            <line x1="5" y1="12" x2="19" y2="12"/>
+          </svg>
+          <span>New</span>
+        </button>
+
+        <button type="button" id="searchToggleBtn" class="nav-item">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="11" cy="11" r="8"/>
+            <line x1="21" y1="21" x2="16.65" y2="16.65"/>
+          </svg>
+          <span>Search</span>
+        </button>
+
+        <div id="searchBarWrap" class="search-wrap hidden">
+          <input type="text" id="chatSearchInput" placeholder="Filter chats..." autocomplete="off" />
+        </div>
+
+        <button type="button" id="libraryBtn" class="nav-item">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/>
+            <path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/>
+          </svg>
+          <span>Your library</span>
+          <span id="uploadsCountBadge" class="nav-count hidden">0</span>
+        </button>
+      </nav>
+
+      <div class="sidebar-divider"></div>
+
+      <div class="chats-section">
+        <div id="threadList" class="thread-list">
+          <div class="empty-subtle">No conversations yet</div>
+        </div>
+      </div>
+    </aside>
+
+    <!-- Hidden shared file input -->
+    <input
+      type="file"
+      id="fileInput"
+      hidden
+      multiple
+      accept=".pdf,.docx,.pptx,.xlsx,.csv,.json,.html,.htm,.md,.txt,.png,.jpg,.jpeg,.webp,.bmp,.tiff"
+    />
+
+    <!-- MAIN WORKSPACE (Chat View) -->
+    <main id="chatWorkspace" class="workspace">
+      <header class="topbar">
+        <div class="topbar-left">
+          <button type="button" id="sidebarOpenBtn" class="icon-btn top-open-btn" title="Show sidebar" aria-label="Show sidebar">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+              <rect x="3" y="3" width="18" height="18" rx="2"/>
+              <line x1="9" y1="3" x2="9" y2="21"/>
+            </svg>
+          </button>
+          <span id="threadTitle" class="thread-title"></span>
+          <span id="scopeBadge" class="scope-pill hidden"></span>
+        </div>
+        <div class="topbar-right">
+          <button type="button" id="sourcesToggleBtn" class="topbar-btn hidden" aria-label="Toggle sources">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/>
+              <polyline points="14 2 14 8 20 8"/>
+            </svg>
+            <span id="sourcesToggleLabel">Sources</span>
+          </button>
+        </div>
+      </header>
+
+      <!-- Scrollable chat messages -->
+      <div id="chatMessages" class="chat-scroll">
+        <div class="chat-column"></div>
+      </div>
+
+      <!-- Hero greeting (shown centered only when empty) -->
+      <div id="emptyHero" class="empty-hero">
+        <div class="hero-heading">
+          <span class="spark-mark" aria-hidden="true">
+            <img src="/static/logo.svg?v=2" alt="" width="38" height="38" style="display: block;" />
+          </span>
+          <h1>You’re here!</h1>
+        </div>
+      </div>
+
+      <!-- Composer (centered on empty state, docked bottom in chat) -->
+      <div class="composer-wrap">
+        <form id="chatForm" class="composer">
+          <textarea
+            id="chatInput"
+            rows="1"
+            placeholder="How can I help you today?"
+            required
+          ></textarea>
+          <div class="composer-footer">
+            <div class="composer-left">
+              <button type="button" id="attachBtn" class="composer-icon-btn" title="Upload files" aria-label="Upload files">
+                <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+                  <line x1="12" y1="5" x2="12" y2="19"/>
+                  <line x1="5" y1="12" x2="19" y2="12"/>
+                </svg>
+              </button>
+              <span id="activeJobPill" class="active-job-pill hidden"></span>
+            </div>
+            <button type="submit" id="sendBtn" class="send-btn" title="Send" aria-label="Send">
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+                <line x1="12" y1="20" x2="12" y2="4"/>
+                <polyline points="6 10 12 4 18 10"/>
+              </svg>
+            </button>
+          </div>
+        </form>
+      </div>
+    </main>
+
+    <!-- DEDICATED FULL-PAGE LIBRARY VIEW -->
+    <section id="libraryPage" class="library-page hidden" aria-label="Your library">
+      <header class="lib-topbar">
+        <div class="topbar-left">
+          <button type="button" id="libSidebarOpenBtn" class="icon-btn top-open-btn" title="Show sidebar" aria-label="Show sidebar">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+              <rect x="3" y="3" width="18" height="18" rx="2"/>
+              <line x1="9" y1="3" x2="9" y2="21"/>
+            </svg>
+          </button>
+          <span class="lib-crumb">Your library</span>
+        </div>
+        <div class="topbar-right">
+          <button type="button" id="libBackToChatBtn" class="topbar-btn">Back to chat</button>
+        </div>
+      </header>
+
+      <div class="lib-scroll">
+        <div class="lib-container">
+          <!-- Top Header + Search -->
+          <div class="lib-header">
+            <h1 class="lib-title">Your library</h1>
+            <div class="lib-search-pill">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="color: var(--text-muted); flex-shrink: 0;">
+                <circle cx="11" cy="11" r="8"/>
+                <line x1="21" y1="21" x2="16.65" y2="16.65"/>
+              </svg>
+              <input type="text" id="libSearchInput" placeholder="Search" autocomplete="off" />
+              <span class="lib-kbd-hint">Ctrl F</span>
+            </div>
+          </div>
+
+          <!-- Underline Tabs + View Toggle + New Button -->
+          <div class="lib-nav-row">
+            <div class="lib-tabs">
+              <button type="button" class="lib-tab active" data-lib-tab="all">All</button>
+              <button type="button" class="lib-tab" data-lib-tab="files">Files</button>
+              <button type="button" class="lib-tab" data-lib-tab="web">Web URLs</button>
+            </div>
+            <div class="lib-nav-actions">
+              <button type="button" id="clearFilterBtn" class="btn-subtle hidden">Clear filter</button>
+              <div class="view-toggle" role="group" aria-label="View mode">
+                <button type="button" id="viewGridBtn" class="view-btn active" title="Grid view" aria-label="Grid view">
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                    <rect x="3" y="3" width="7" height="7"/><rect x="14" y="3" width="7" height="7"/>
+                    <rect x="14" y="14" width="7" height="7"/><rect x="3" y="14" width="7" height="7"/>
+                  </svg>
+                </button>
+                <button type="button" id="viewListBtn" class="view-btn" title="List view" aria-label="List view">
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                    <line x1="8" y1="6" x2="21" y2="6"/><line x1="8" y1="12" x2="21" y2="12"/><line x1="8" y1="18" x2="21" y2="18"/>
+                    <line x1="3" y1="6" x2="3.01" y2="6"/><line x1="3" y1="12" x2="3.01" y2="12"/><line x1="3" y1="18" x2="3.01" y2="18"/>
+                  </svg>
+                </button>
+              </div>
+              <button type="button" id="browseBtn" class="lib-primary-btn">
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+                  <line x1="12" y1="5" x2="12" y2="19"/>
+                  <line x1="5" y1="12" x2="19" y2="12"/>
+                </svg>
+                <span>Upload</span>
+              </button>
+            </div>
+          </div>
+
+          <!-- Clean Upload & URL Input Row -->
+          <div class="lib-ingest-row">
+            <div id="dropZone" class="lib-drop-zone">
+              <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" style="color: var(--accent); flex-shrink: 0;">
+                <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
+                <polyline points="17 8 12 3 7 8"/>
+                <line x1="12" y1="3" x2="12" y2="15"/>
+              </svg>
+              <div class="lib-drop-copy">
+                <div class="drop-text"><strong>Drop files here</strong> or click to browse</div>
+                <span class="drop-hint">PDF, DOCX, PPTX, XLSX, CSV, JSON, MD, Images</span>
+              </div>
+            </div>
+
+            <form id="urlForm" class="lib-url-form">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" style="color: var(--text-muted); flex-shrink: 0;">
+                <circle cx="12" cy="12" r="10"/>
+                <line x1="2" y1="12" x2="22" y2="12"/>
+                <path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/>
+              </svg>
+              <input type="url" id="urlInput" placeholder="https://example.com/article" required />
+              <button type="submit" class="btn-subtle">Index URL</button>
+            </form>
+          </div>
+
+          <!-- Live Ingestion & Chunking Progress -->
+          <div id="jobStatus" class="hidden"></div>
+
+          <!-- Responsive Preview Cards Grid / List -->
+          <div id="docList" class="lib-gallery-grid">
+            <div class="lib-empty">
+              <h3>No files in your library yet</h3>
+              <p>Click any tile above or drop a file anywhere here to get started.</p>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- SOURCES & EVIDENCE DRAWER -->
+    <aside id="evidenceDrawer" class="side-drawer" aria-label="Sources">
+      <header class="drawer-header">
+        <div>
+          <h2>Sources</h2>
+          <span id="evidenceMeta" class="drawer-meta">0 matched</span>
+        </div>
+        <button type="button" id="closeDrawerBtn" class="icon-btn" title="Close sources" aria-label="Close sources">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <line x1="18" y1="6" x2="6" y2="18"/>
+            <line x1="6" y1="6" x2="18" y2="18"/>
+          </svg>
+        </button>
+      </header>
+      <div id="evidenceList" class="drawer-body"></div>
+    </aside>
+  </div>
+
+  <!-- Image Lightbox Modal -->
+  <div id="imageModal" class="modal hidden">
+    <div class="modal-backdrop"></div>
+    <div class="modal-content">
+      <button type="button" id="closeModalBtn" class="modal-close" aria-label="Close preview">&times;</button>
+      <img id="modalImg" src="" alt="Source evidence preview" />
+      <p id="modalCaption" class="modal-caption"></p>
+    </div>
+  </div>
+
+  <!-- Full Document / PDF Viewer Modal -->
+  <div id="docViewerModal" class="modal hidden">
+    <div class="modal-backdrop"></div>
+    <div class="doc-viewer-content">
+      <header class="doc-viewer-header">
+        <span id="docViewerTitle" class="doc-viewer-title">Document</span>
+        <div class="doc-viewer-actions">
+          <a id="docViewerNewTab" href="#" target="_blank" rel="noopener noreferrer" class="btn-subtle">Open in new tab</a>
+          <button type="button" id="closeDocViewerBtn" class="icon-btn" aria-label="Close viewer">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <line x1="18" y1="6" x2="6" y2="18"/>
+              <line x1="6" y1="6" x2="18" y2="18"/>
+            </svg>
+          </button>
+        </div>
+      </header>
+      <iframe id="docViewerFrame" class="doc-viewer-frame" src="" title="Document preview"></iframe>
+    </div>
+  </div>
+
+  <!-- Confirmation Modal -->
+  <div id="confirmModal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="confirmTitle">
+    <div class="modal-backdrop"></div>
+    <div class="confirm-content">
+      <h3 id="confirmTitle" class="confirm-title">Confirm delete</h3>
+      <p id="confirmMessage" class="confirm-message">Are you sure you want to delete this item?</p>
+      <div class="confirm-actions">
+        <button type="button" id="confirmCancelBtn" class="btn-subtle">Cancel</button>
+        <button type="button" id="confirmOkBtn" class="btn-danger">Delete</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Chat Context Menu (Claude-exact styling: Pin/Unpin, Rename, Delete) -->
+  <div id="chatMenu" class="context-menu hidden" role="menu">
+    <button type="button" id="chatMenuPinBtn" class="context-item" role="menuitem">
+      <span id="chatMenuPinLabel">Pin</span>
+      <span class="context-kbd">P</span>
+    </button>
+    <button type="button" id="chatMenuRenameBtn" class="context-item" role="menuitem">
+      <span>Rename</span>
+      <span class="context-kbd">R</span>
+    </button>
+    <div class="context-divider"></div>
+    <button type="button" id="chatMenuDeleteBtn" class="context-item danger" role="menuitem">
+      <span>Delete</span>
+      <span class="context-kbd">Backspace</span>
+    </button>
+  </div>
+
+  <!-- Rename Conversation Modal -->
+  <div id="renameModal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="renameTitle">
+    <div class="modal-backdrop"></div>
+    <form id="renameForm" class="confirm-content">
+      <h3 id="renameTitle" class="confirm-title">Rename conversation</h3>
+      <input type="text" id="renameInput" class="rename-input" maxlength="120" required />
+      <div class="confirm-actions">
+        <button type="button" id="renameCancelBtn" class="btn-subtle">Cancel</button>
+        <button type="submit" class="lib-primary-btn" style="padding: 6px 14px; font-size: 12px;">Save</button>
+      </div>
+    </form>
+  </div>
+
+  <!-- Toast Notifications Container -->
+  <div id="toastContainer" class="toast-container" aria-live="polite"></div>
+
+  <script src="/static/app.js?v=15"></script>
+</body>
+</html>

@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="8 7 48 50" fill="none">
+  <!-- Full-bleed isometric Poneglyph cube (zero padding so favicon fills the entire 16x16 slot) -->
+  <!-- Top face -->
+  <path d="M32 9L54 21.2L32 33.4L10 21.2L32 9Z" fill="#2a2520" stroke="#f0ab42" stroke-width="3.2" stroke-linejoin="round"/>
+  <!-- Left face -->
+  <path d="M10 21.2L32 33.4V55L10 42.8V21.2Z" fill="#1d1915" stroke="#f0ab42" stroke-width="3.2" stroke-linejoin="round"/>
+  <!-- Right face -->
+  <path d="M54 21.2L32 33.4V55L54 42.8V21.2Z" fill="#141210" stroke="#f0ab42" stroke-width="3.2" stroke-linejoin="round"/>
+
+  <!-- Bold carved glyphs legible at 16px -->
+  <path d="M26 21.2H38M32 16.5V26" stroke="#f2e9d8" stroke-width="2.2" stroke-linecap="round"/>
+  <path d="M15.5 30.5L26 36.2M15.5 37.5L26 43.2M15.5 44L23 48.1" stroke="#e59a28" stroke-width="2.4" stroke-linecap="round"/>
+  <path d="M48.5 30.5L38 36.2M48.5 37.5L38 43.2M48.5 44L41 48.1" stroke="#f2e9d8" stroke-width="2.4" stroke-linecap="round" opacity="0.9"/>
+</svg>

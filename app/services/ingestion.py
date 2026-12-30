@@ -14,6 +14,7 @@ from langchain_core.documents import Document
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 from app.config import get_settings
 from app.models.schemas import IngestEvent, IngestJobResponse
+from app.services.chunking import _build_token_splitter, split_markdown_parent_child, split_markdown_with_headings
 from app.services.job_store import get_job_store
 from app.services.tabular import get_tabular_store
 from app.services.vectorstore import get_vector_store
@@ -22,8 +23,9 @@ from app.services.vision import describe_image_with_groq, generate_ai_chunk_summ
 logger = logging.getLogger(__name__)
 
 IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tiff"}
-DOCLING_EXTENSIONS = {".pdf", ".docx", ".pptx", ".xlsx", ".html", ".htm", ".md", ".txt"}
-SUPPORTED_EXTENSIONS = IMAGE_EXTENSIONS | DOCLING_EXTENSIONS | {".csv", ".json"}
+HTML_EXTENSIONS = {".html", ".htm"}
+DOCLING_EXTENSIONS = {".pdf", ".docx", ".pptx", ".xlsx", ".md", ".txt"}
+SUPPORTED_EXTENSIONS = IMAGE_EXTENSIONS | HTML_EXTENSIONS | DOCLING_EXTENSIONS | {".csv", ".json"}
 
 # Ephemeral cache of active jobs + in-process SSE subscribers (SQLite is the source of truth)
 INGEST_JOBS: dict[str, IngestJobResponse] = {}
@@ -194,12 +196,7 @@ def _split_markdown_table(table_md: str, max_chars: int) -> list[str]:
 
 
 def _build_text_splitter() -> RecursiveCharacterTextSplitter:
-    settings = get_settings()
-    return RecursiveCharacterTextSplitter(
-        chunk_size=settings.chunk_size,
-        chunk_overlap=settings.chunk_overlap,
-        separators=["\n## ", "\n### ", "\n\n", "\n", ". ", " ", ""],
-    )
+    return _build_token_splitter(max_tokens=320, overlap_tokens=50)
 
 
 def _save_parse_cache(file_hash: str, payload: dict[str, Any]) -> None:
@@ -368,6 +365,7 @@ async def process_file_job(
             image_url: Optional[str] = None,
             table_image_url: Optional[str] = None,
             ai_summary: str = "",
+            parent_content: str = "",
         ) -> None:
             nonlocal text_count, table_count, image_count
             idx = len(chunks)
@@ -391,6 +389,8 @@ async def process_file_job(
                 meta["table_image_url"] = table_image_url
             if ai_summary:
                 meta["ai_summary"] = ai_summary
+            if parent_content:
+                meta["parent_content"] = parent_content[:3600]
 
             stored_text = f"{ai_summary}\n\n{content}" if ai_summary else content
             chunks.append(Document(page_content=stored_text, metadata=meta))
@@ -466,6 +466,110 @@ async def process_file_job(
             for part in parts:
                 _append_chunk(part, chunk_type="text")
                 _push_preview(job_id, "text", part)
+
+        elif ext in HTML_EXTENSIONS:
+            from app.services.web_crawler import (
+                SyncBrowserRenderer,
+                extract_page_content,
+                looks_like_js_shell,
+            )
+
+            raw_html = file_path.read_text(encoding="utf-8", errors="replace")
+            file_url = saved_original.resolve().as_uri()
+            _update_job(job_id, status="parsing", progress=20, stage="Parsing HTML document...")
+            _push_event(job_id, "Parsing HTML file", original_filename, status="running")
+
+            views: list[tuple[str, dict]] = []
+            parsed_static = extract_page_content(raw_html, file_url, "")
+            needs_js = looks_like_js_shell(raw_html, parsed_static["text"]) or (
+                len(raw_html) > 6000 and len(parsed_static["text"]) < max(500, int(len(raw_html) * 0.08))
+            )
+
+            if needs_js:
+                _push_event(job_id, "Detected interactive JS HTML", "Rendering with Playwright Chromium", status="running")
+                renderer = SyncBrowserRenderer()
+                try:
+                    rendered_html = await asyncio.to_thread(renderer.render, file_url, 18000)
+                    if rendered_html:
+                        base_parsed = extract_page_content(rendered_html, file_url, "")
+                        if len(base_parsed["text"]) > len(parsed_static["text"]):
+                            views.append((base_parsed["title"] or original_filename, base_parsed))
+                        else:
+                            views.append((parsed_static["title"] or original_filename, parsed_static))
+
+                        # Capture all unique hash-routed / select-switched views inside the HTML app
+                        from bs4 import BeautifulSoup as _BS
+
+                        _soup = _BS(rendered_html, "lxml")
+                        hash_targets: list[tuple[str, str]] = []
+                        seen_h: set[str] = set()
+                        for opt in _soup.select("select option[value]"):
+                            val = str(opt.get("value") or "").strip()
+                            lbl = opt.get_text(" ", strip=True) or val
+                            if val and val not in seen_h:
+                                seen_h.add(val)
+                                hash_targets.append((f"#lesson/{val}", lbl))
+                        for a in _soup.select("a[href^='#']"):
+                            href = str(a.get("href") or "").strip()
+                            lbl = a.get_text(" ", strip=True) or href
+                            if href and href != "#" and href not in seen_h:
+                                seen_h.add(href)
+                                hash_targets.append((href, lbl))
+
+                        # Deduplicate & cap views
+                        seen_sigs: set[str] = {views[0][1]["text"][:200]} if views else set()
+                        for h_url, h_lbl in hash_targets[:30]:
+                            target_url = f"{file_url}{h_url}"
+                            v_html = await asyncio.to_thread(renderer.render, target_url, 12000)
+                            if not v_html:
+                                continue
+                            v_parsed = extract_page_content(v_html, target_url, "")
+                            sig = v_parsed["text"][:200]
+                            if v_parsed["text"] and sig not in seen_sigs:
+                                seen_sigs.add(sig)
+                                views.append((h_lbl, v_parsed))
+                        _push_event(job_id, "JS rendering complete", f"{len(views)} view(s) extracted", status="done")
+                finally:
+                    await asyncio.to_thread(renderer.close)
+
+            if not views:
+                views.append((parsed_static["title"] or original_filename, parsed_static))
+
+            # Build chunks (parent-child text + deduplicated tables)
+            seen_tbl_hashes: set[str] = set()
+            table_idx = 0
+            for v_idx, (v_title, v_data) in enumerate(views, start=1):
+                for tbl in v_data["tables"]:
+                    th = _sha256_bytes(tbl["markdown"].encode("utf-8"))
+                    if th in seen_tbl_hashes:
+                        continue
+                    seen_tbl_hashes.add(th)
+                    table_idx += 1
+                    label = tbl["caption"] or f"Table {table_idx} ({v_title})"
+                    for sub in _split_markdown_table(tbl["markdown"], max_chars=1600):
+                        _append_chunk(f"[{label}]\n\n{sub}", chunk_type="table", page=v_idx)
+                    _push_preview(job_id, "table", f"{label}: {tbl['markdown'][:500]}", page=v_idx)
+
+                if v_data["text"]:
+                    pc_items = split_markdown_parent_child(
+                        v_data["text"],
+                        child_tokens=180,
+                        overlap_tokens=30,
+                        parent_tokens=680,
+                        doc_title=v_title,
+                    )
+                    for item in pc_items:
+                        _append_chunk(item["content"], chunk_type="text", page=v_idx, parent_content=item["parent_content"])
+                    if pc_items and v_idx <= 4:
+                        _push_preview(job_id, "text", pc_items[0]["content"], page=v_idx)
+
+            _update_job(job_id, tables_found=table_idx, progress=75)
+            _push_event(
+                job_id,
+                "Extracted HTML content",
+                f"{len(views)} view(s) · {table_idx} table(s) · {text_count} text chunks",
+                status="done",
+            )
 
         elif ext in DOCLING_EXTENSIONS:
             cached = _load_parse_cache(file_hash)
@@ -577,14 +681,19 @@ async def process_file_job(
                     )
                     _push_preview(job_id, "image", caption, page=page_no, image_url=img_url)
 
-            # 3. Text chunks
-            splitter = _build_text_splitter()
-            text_parts = [p.strip() for p in splitter.split_text(full_md) if p.strip()]
-            _push_event(job_id, "Splitting text sections", f"{len(text_parts)} chunks", status="done")
-            for part in text_parts:
-                _append_chunk(part, chunk_type="text")
-            for part in text_parts[:6]:
-                _push_preview(job_id, "text", part)
+            # 3. Parent-Child (Small-to-Big) heading-aware, token-sized text chunks
+            pc_items = split_markdown_parent_child(
+                full_md,
+                child_tokens=180,
+                overlap_tokens=30,
+                parent_tokens=680,
+                doc_title=Path(original_filename).stem,
+            )
+            _push_event(job_id, "Splitting text sections", f"{len(pc_items)} child chunks (parent-child)", status="done")
+            for item in pc_items:
+                _append_chunk(item["content"], chunk_type="text", parent_content=item["parent_content"])
+            for item in pc_items[:6]:
+                _push_preview(job_id, "text", item["content"])
 
         else:
             raise ValueError(f"Unsupported file extension: {ext}")
@@ -883,12 +992,19 @@ async def process_url_job(
                         table_count += 1
                     _push_preview(job_id, "table", f"{label}: {tbl['markdown'][:500]}", page=p_idx)
 
-                # Main text
+                # Main text (parent-child, heading-aware, token-sized)
                 if page["text"]:
-                    parts = splitter.split_text(page["text"])
-                    for part in parts:
+                    pc_items = split_markdown_parent_child(
+                        page["text"],
+                        child_tokens=180,
+                        overlap_tokens=30,
+                        parent_tokens=680,
+                        doc_title=page_title,
+                    )
+                    for item in pc_items:
                         cid = f"{doc_id}_{len(chunks)}"
-                        content = f"[Page: {page_title} ({page_url})]\n{part}"
+                        content = f"[Page: {page_title} ({page_url})]\n{item['content']}"
+                        parent_content = f"[Page: {page_title} ({page_url})]\n{item['parent_content']}"
                         chunks.append(
                             Document(
                                 page_content=content,
@@ -903,14 +1019,15 @@ async def process_url_job(
                                     "chunk_id": cid,
                                     "chunk_index": len(chunks),
                                     "page": p_idx,
+                                    "parent_content": parent_content[:3600],
                                     "created_at": created_at,
                                 },
                             )
                         )
                         chunk_ids.append(cid)
                         text_count += 1
-                    if parts:
-                        _push_preview(job_id, "text", parts[0], page=p_idx)
+                    if pc_items:
+                        _push_preview(job_id, "text", pc_items[0]["content"], page=p_idx)
 
             # 2) Download & OCR/caption ALL unique web images across all crawled pages
             if candidate_images:

@@ -320,7 +320,7 @@ async def web_search_node(state: AgentState) -> dict[str, Any]:
     query = state["original_query"]
 
     def _ddg_search() -> list[dict[str, Any]]:
-        from duckduckgo_search import DDGS
+        from ddgs import DDGS
 
         with DDGS() as ddgs:
             return list(ddgs.text(query, max_results=5))
@@ -365,6 +365,7 @@ async def generate_node(state: AgentState) -> dict[str, Any]:
     docs = state.get("retrieved_docs") or []
 
     context_blocks: list[str] = []
+    seen_parents: set[str] = set()
     total_chars = 0
     for idx, item in enumerate(docs, start=1):
         meta = item.get("metadata") or {}
@@ -372,7 +373,14 @@ async def generate_node(state: AgentState) -> dict[str, Any]:
         ctype = meta.get("chunk_type", "text")
         page_str = f" | page {meta['page']}" if meta.get("page") else ""
         header = f"[{idx}] ({ctype.upper()} | {src}{page_str})"
-        block = f"{header}\n{item['content']}"
+        # Small-to-Big: expand text child chunk to its full parent section for richer LLM context
+        text_body = meta.get("parent_content") if (ctype == "text" and meta.get("parent_content")) else item["content"]
+        if ctype == "text" and meta.get("parent_content"):
+            sig = text_body[:240]
+            if sig in seen_parents:
+                continue
+            seen_parents.add(sig)
+        block = f"{header}\n{text_body}"
         if total_chars + len(block) > settings.max_context_chars and context_blocks:
             break
         context_blocks.append(block)

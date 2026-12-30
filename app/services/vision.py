@@ -132,6 +132,19 @@ async def describe_image_with_groq(image_path: Path, context_hint: str = "") -> 
         return f"[Image: {image_path.name}]"
 
 
+@lru_cache
+def _summary_llm() -> ChatGroq:
+    """Cached Groq fast LLM client to reuse HTTP connections across ingestion calls."""
+    settings = get_settings()
+    return ChatGroq(
+        model=settings.groq_fast_model,
+        api_key=settings.groq_api_key,
+        temperature=0.0,
+        max_tokens=220,
+        max_retries=0,
+    )
+
+
 async def generate_ai_chunk_summary(content: str, chunk_type: str, context_hint: str = "") -> str:
     """Generate a concise AI-enhanced searchable summary (ported from Multi_Model_RAG)."""
     settings = get_settings()
@@ -139,13 +152,7 @@ async def generate_ai_chunk_summary(content: str, chunk_type: str, context_hint:
         return ""
 
     try:
-        llm = ChatGroq(
-            model=settings.groq_fast_model,
-            api_key=settings.groq_api_key,
-            temperature=0.0,
-            max_tokens=220,
-            max_retries=0,
-        )
+        llm = _summary_llm()
         prompt = (
             f"Source: {context_hint}\n"
             f"Content type: {chunk_type}\n\n"

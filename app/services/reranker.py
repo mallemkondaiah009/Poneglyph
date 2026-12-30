@@ -22,7 +22,14 @@ def _get_bge_cross_encoder():
     from sentence_transformers import CrossEncoder
 
     settings = get_settings()
-    return CrossEncoder(settings.bge_reranker_model, device="cpu")
+    try:
+        return CrossEncoder(
+            settings.bge_reranker_model,
+            device="cpu",
+            local_files_only=True,
+        )
+    except Exception:
+        return CrossEncoder(settings.bge_reranker_model, device="cpu")
 
 
 def rerank_documents(

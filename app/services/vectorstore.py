@@ -1,6 +1,9 @@
+import json
 import logging
 import re
+import shutil
 import threading
+from pathlib import Path
 from typing import Any, Optional
 import bm25s
 from langchain_chroma import Chroma
@@ -28,12 +31,74 @@ class HybridVectorStore:
             collection_metadata={"hnsw:space": "cosine"},
         )
         self._lock = threading.Lock()
+        self._bm25_dir: Path = settings.bm25_dir
         self._bm25_retriever: Optional[bm25s.BM25] = None
         self._bm25_docs: list[Document] = []
-        self.rebuild_bm25()
+        if not self._load_bm25_from_disk():
+            self.rebuild_bm25()
+
+    def _chroma_count(self) -> int:
+        try:
+            return int(self._chroma._collection.count())
+        except Exception:
+            raw = self._chroma.get(include=[])
+            return len(raw.get("ids") or [])
+
+    def _clear_bm25_disk(self) -> None:
+        if self._bm25_dir.exists():
+            shutil.rmtree(self._bm25_dir, ignore_errors=True)
+        self._bm25_dir.mkdir(parents=True, exist_ok=True)
+
+    def _load_bm25_from_disk(self) -> bool:
+        """Load persisted bm25s index if present and in sync with ChromaDB."""
+        docs_path = self._bm25_dir / "docs.json"
+        if not docs_path.exists():
+            return False
+        try:
+            with self._lock:
+                chroma_count = self._chroma_count()
+                payload = json.loads(docs_path.read_text(encoding="utf-8"))
+                if len(payload) != chroma_count:
+                    logger.info(
+                        "Persisted bm25s index out of sync (disk=%d, chroma=%d); rebuilding.",
+                        len(payload),
+                        chroma_count,
+                    )
+                    return False
+                docs = [
+                    Document(page_content=item["page_content"], metadata=item.get("metadata") or {})
+                    for item in payload
+                ]
+                self._bm25_docs = docs
+                if docs:
+                    self._bm25_retriever = bm25s.BM25.load(str(self._bm25_dir), mmap=False)
+                else:
+                    self._bm25_retriever = None
+                logger.info("Loaded persistent bm25s index from disk (%d chunks).", len(docs))
+                return True
+        except Exception as exc:
+            logger.warning("Failed to load persisted bm25s index (%s); rebuilding.", exc)
+            return False
+
+    def _save_bm25_to_disk(self, retriever: Optional[bm25s.BM25], docs: list[Document]) -> None:
+        """Persist bm25s index and paired Document metadata to data/bm25_index/."""
+        try:
+            self._clear_bm25_disk()
+            if retriever is not None and docs:
+                retriever.save(str(self._bm25_dir))
+            payload = [
+                {"page_content": d.page_content, "metadata": d.metadata}
+                for d in docs
+            ]
+            (self._bm25_dir / "docs.json").write_text(
+                json.dumps(payload, ensure_ascii=False),
+                encoding="utf-8",
+            )
+        except Exception as exc:
+            logger.warning("Failed to persist bm25s index to disk: %s", exc)
 
     def rebuild_bm25(self) -> None:
-        """Rebuild the in-memory bm25s index from all chunks stored in ChromaDB."""
+        """Rebuild the bm25s index from all chunks stored in ChromaDB and persist to disk."""
         with self._lock:
             raw = self._chroma.get(include=["documents", "metadatas"])
             ids = raw.get("ids") or []
@@ -62,6 +127,8 @@ class HybridVectorStore:
                 self._bm25_retriever = retriever
             else:
                 self._bm25_retriever = None
+
+            self._save_bm25_to_disk(self._bm25_retriever, self._bm25_docs)
 
     def add_documents(self, docs: list[Document], ids: Optional[list[str]] = None) -> int:
         """Add Document chunks to ChromaDB and refresh the bm25s index."""

@@ -71,6 +71,10 @@ class Settings(BaseSettings):
     def jobs_db(self) -> Path:
         return self.data_dir / "jobs.db"
 
+    @property
+    def bm25_dir(self) -> Path:
+        return self.data_dir / "bm25_index"
+
     def ensure_dirs(self) -> None:
         for path in (
             self.data_dir,
@@ -79,6 +83,7 @@ class Settings(BaseSettings):
             self.uploads_dir,
             self.files_dir,
             self.cache_dir,
+            self.bm25_dir,
         ):
             path.mkdir(parents=True, exist_ok=True)
 

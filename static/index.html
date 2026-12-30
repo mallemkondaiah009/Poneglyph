@@ -11,7 +11,7 @@
     href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=Newsreader:opsz,wght@6..72,400;6..72,500;6..72,600&display=swap"
     rel="stylesheet"
   />
-  <link rel="stylesheet" href="/static/styles.css?v=15" />
+  <link rel="stylesheet" href="/static/styles.css?v=30" />
   <script src="https://cdn.jsdelivr.net/npm/marked/marked.min.js"></script>
 </head>
 <body>
@@ -298,6 +298,7 @@
         </div>
       </header>
       <iframe id="docViewerFrame" class="doc-viewer-frame" src="" title="Document preview"></iframe>
+      <div id="docViewerRich" class="doc-viewer-rich hidden"></div>
     </div>
   </div>
 
@@ -344,9 +345,33 @@
     </form>
   </div>
 
+  <!-- Live Ingestion & Chunking Inspector Popup -->
+  <div id="ingestModal" class="modal hidden" role="dialog" aria-modal="true" aria-label="Live ingestion pipeline">
+    <div class="modal-backdrop"></div>
+    <div class="ingest-modal-content">
+      <header class="ingest-modal-header">
+        <div class="pipeline-head-left">
+          <span id="ingestStatusTag" class="pipeline-status-tag">Processing</span>
+          <span id="ingestSourceTitle" class="ingest-source-title">Uploading...</span>
+        </div>
+        <div class="pipeline-head-right">
+          <span id="ingestPct" class="pipeline-pct">0%</span>
+          <button type="button" id="ingestBgBtn" class="btn-subtle">Run in background</button>
+          <button type="button" id="closeIngestModalBtn" class="icon-btn" aria-label="Close">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <line x1="18" y1="6" x2="6" y2="18"/>
+              <line x1="6" y1="6" x2="18" y2="18"/>
+            </svg>
+          </button>
+        </div>
+      </header>
+      <div id="ingestModalBody" class="ingest-modal-body"></div>
+    </div>
+  </div>
+
   <!-- Toast Notifications Container -->
   <div id="toastContainer" class="toast-container" aria-live="polite"></div>
 
-  <script src="/static/app.js?v=15"></script>
+  <script src="/static/app.js?v=30"></script>
 </body>
 </html>

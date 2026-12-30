@@ -158,6 +158,18 @@ class HybridVectorStore:
                     asset_file.unlink(missing_ok=True)
                 except OSError as exc:
                     logger.warning("Failed to remove %s: %s", asset_file, exc)
+        for p_file in (settings.data_dir / "previews").glob(f"{doc_id}*"):
+            try:
+                p_file.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+        try:
+            from app.services.tabular import get_tabular_store
+
+            get_tabular_store().delete_doc_tables(doc_id)
+        except Exception as exc:
+            logger.warning("Failed to drop DuckDB tables for %s: %s", doc_id, exc)
 
         self.rebuild_bm25()
         return len(ids)

@@ -10,7 +10,7 @@ class AgentState(TypedDict):
     original_query: str
     query: str
     doc_ids: Optional[list[str]]
-    route: Literal["vectorstore", "web_search", "direct"]
+    route: Literal["vectorstore", "sql_query", "web_search", "direct"]
     retrieved_docs: list[dict[str, Any]]
     citations: list[dict[str, Any]]
     rewrite_count: int

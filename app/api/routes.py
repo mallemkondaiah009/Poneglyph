@@ -1,4 +1,9 @@
+import asyncio
+import csv
+import io
 import json
+import shutil
+import subprocess
 import uuid
 from pathlib import Path
 from typing import AsyncGenerator
@@ -20,12 +25,15 @@ from app.models.schemas import (
     ThreadUpdateRequest,
 )
 from app.services.ingestion import (
-    INGEST_JOBS,
     SUPPORTED_EXTENSIONS,
     create_job,
+    get_job,
     process_file_job,
     process_url_job,
+    subscribe_job,
+    unsubscribe_job,
 )
+from app.services.job_store import get_job_store
 from app.services.vectorstore import get_vector_store
 from app.services.vision import strip_think_tags
 
@@ -102,22 +110,327 @@ async def ingest_file(
 async def ingest_url(req: IngestUrlRequest, background_tasks: BackgroundTasks):
     url_str = str(req.url)
     job = create_job(source=url_str)
-    background_tasks.add_task(process_url_job, job.job_id, url_str, req.replace_existing)
+    background_tasks.add_task(
+        process_url_job,
+        job.job_id,
+        url_str,
+        req.replace_existing,
+        req.max_pages,
+        req.max_depth,
+        req.max_images,
+    )
     return job
 
 
 @router.get("/ingest/status/{job_id}", response_model=IngestJobResponse)
 async def get_ingest_status(job_id: str):
-    job = INGEST_JOBS.get(job_id)
+    job = get_job(job_id)
     if not job:
         raise HTTPException(status_code=404, detail=f"Job '{job_id}' not found.")
     return job
+
+
+@router.get("/ingest/jobs", response_model=list[IngestJobResponse])
+async def list_ingest_jobs(limit: int = 30):
+    return get_job_store().list_jobs(limit=limit)
+
+
+@router.get("/ingest/stream/{job_id}")
+async def stream_ingest_status(job_id: str):
+    job = get_job(job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail=f"Job '{job_id}' not found.")
+
+    async def event_generator() -> AsyncGenerator[str, None]:
+        loop = asyncio.get_running_loop()
+        q = subscribe_job(job_id, loop)
+        try:
+            # Always send current snapshot immediately (covers finished jobs & reconnects)
+            current = get_job(job_id)
+            if current is not None:
+                yield f"data: {current.model_dump_json()}\n\n"
+                if current.status in ("completed", "failed"):
+                    return
+
+            while True:
+                try:
+                    payload = await asyncio.wait_for(q.get(), timeout=15.0)
+                except asyncio.TimeoutError:
+                    yield ": keepalive\n\n"
+                    continue
+                yield f"data: {payload}\n\n"
+                if '"status":"completed"' in payload or '"status": "completed"' in payload or '"status":"failed"' in payload or '"status": "failed"' in payload:
+                    return
+        finally:
+            unsubscribe_job(job_id, loop, q)
+
+    return StreamingResponse(
+        event_generator(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
 
 
 @router.get("/documents", response_model=list[DocumentInfo])
 async def list_documents():
     store = get_vector_store()
     return store.list_documents()
+
+
+def _convert_office_to_pdf(source_path: Path, out_pdf: Path) -> bool:
+    """Convert .pptx / .docx to an exact pixel-perfect PDF using LibreOffice or MS Office COM."""
+    out_pdf.parent.mkdir(parents=True, exist_ok=True)
+    if out_pdf.exists() and out_pdf.stat().st_size > 0:
+        return True
+
+    ext = source_path.suffix.lower()
+
+    # 1. Try LibreOffice headless if available (cross-platform)
+    soffice = shutil.which("soffice")
+    if soffice:
+        try:
+            subprocess.run(
+                [soffice, "--headless", "--convert-to", "pdf", "--outdir", str(out_pdf.parent), str(source_path)],
+                check=True,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=90,
+            )
+            generated = out_pdf.parent / f"{source_path.stem}.pdf"
+            if generated.exists():
+                generated.rename(out_pdf)
+                return True
+        except Exception:
+            pass
+
+    # 2. Windows: Microsoft PowerPoint / Word COM (via pywin32) for 100% exact visual rendering
+    try:
+        import pythoncom
+        import win32com.client
+
+        pythoncom.CoInitialize()
+        try:
+            abs_src = str(source_path.resolve())
+            abs_out = str(out_pdf.resolve())
+            if ext == ".pptx":
+                app = win32com.client.DispatchEx("PowerPoint.Application")
+                pres = None
+                try:
+                    pres = app.Presentations.Open(abs_src, WithWindow=False, ReadOnly=True)
+                    # 32 = ppSaveAsPDF
+                    pres.SaveAs(abs_out, 32)
+                finally:
+                    if pres is not None:
+                        pres.Close()
+                    app.Quit()
+                return out_pdf.exists() and out_pdf.stat().st_size > 0
+            elif ext == ".docx":
+                word = win32com.client.DispatchEx("Word.Application")
+                word.Visible = False
+                doc = None
+                try:
+                    doc = word.Documents.Open(abs_src, ReadOnly=True)
+                    # 17 = wdFormatPDF
+                    doc.SaveAs(abs_out, FileFormat=17)
+                finally:
+                    if doc is not None:
+                        doc.Close(False)
+                    word.Quit()
+                return out_pdf.exists() and out_pdf.stat().st_size > 0
+            elif ext in (".xlsx", ".xls"):
+                excel = win32com.client.DispatchEx("Excel.Application")
+                excel.Visible = False
+                excel.DisplayAlerts = False
+                wb = None
+                try:
+                    wb = excel.Workbooks.Open(abs_src, ReadOnly=True)
+                    # Fit wide sheets cleanly to 1 page wide in landscape for crisp reading
+                    for ws in wb.Worksheets:
+                        try:
+                            ws.PageSetup.Orientation = 2  # xlLandscape
+                            ws.PageSetup.Zoom = False
+                            ws.PageSetup.FitToPagesWide = 1
+                            ws.PageSetup.FitToPagesTall = False
+                        except Exception:
+                            pass
+                    # 0 = xlTypePDF
+                    wb.ExportAsFixedFormat(0, abs_out)
+                finally:
+                    if wb is not None:
+                        wb.Close(False)
+                    excel.Quit()
+                return out_pdf.exists() and out_pdf.stat().st_size > 0
+        finally:
+            pythoncom.CoUninitialize()
+    except Exception:
+        return False
+    return False
+
+
+@router.get("/documents/{doc_id}/thumbnail")
+async def get_document_thumbnail(doc_id: str):
+    """Render and cache a real Page 1 / Slide 1 PNG thumbnail for PDF, PPTX, DOCX, or images."""
+    settings = get_settings()
+    thumb_path = settings.data_dir / "previews" / f"{doc_id}_thumb.png"
+    thumb_path.parent.mkdir(parents=True, exist_ok=True)
+    if thumb_path.exists() and thumb_path.stat().st_size > 0:
+        return FileResponse(path=thumb_path, media_type="image/png", content_disposition_type="inline")
+
+    matches = list(settings.files_dir.glob(f"{doc_id}_*"))
+    if not matches:
+        raise HTTPException(status_code=404, detail="Original file not found.")
+    target = matches[0]
+    ext = target.suffix.lower()
+
+    if ext in (".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tiff"):
+        return FileResponse(path=target, content_disposition_type="inline")
+
+    def _render_pdf_page1(pdf_file: Path, out_png: Path) -> bool:
+        try:
+            import pypdfium2 as pdfium
+
+            pdf = pdfium.PdfDocument(str(pdf_file))
+            try:
+                page = pdf[0]
+                bitmap = page.render(scale=1.2)
+                pil_img = bitmap.to_pil()
+                pil_img.save(out_png, format="PNG")
+            finally:
+                pdf.close()
+            return out_png.exists() and out_png.stat().st_size > 0
+        except Exception:
+            return False
+
+    if ext == ".pdf":
+        ok = await asyncio.to_thread(_render_pdf_page1, target, thumb_path)
+        if ok:
+            return FileResponse(path=thumb_path, media_type="image/png", content_disposition_type="inline")
+
+    if ext in (".pptx", ".docx"):
+        preview_pdf = settings.data_dir / "previews" / f"{doc_id}.pdf"
+        converted = await asyncio.to_thread(_convert_office_to_pdf, target, preview_pdf)
+        if converted:
+            ok = await asyncio.to_thread(_render_pdf_page1, preview_pdf, thumb_path)
+            if ok:
+                return FileResponse(path=thumb_path, media_type="image/png", content_disposition_type="inline")
+
+    raise HTTPException(status_code=404, detail="Thumbnail unavailable.")
+
+
+@router.get("/documents/{doc_id}/preview.pdf")
+async def get_document_preview_pdf(doc_id: str):
+    """Serve cached exact PDF rendering for Office documents (.pptx, .docx)."""
+    settings = get_settings()
+    pdf_path = settings.data_dir / "previews" / f"{doc_id}.pdf"
+    if not pdf_path.exists():
+        raise HTTPException(status_code=404, detail="Rendered PDF preview not found.")
+    return FileResponse(path=pdf_path, media_type="application/pdf", content_disposition_type="inline")
+
+
+@router.get("/documents/{doc_id}/preview")
+async def get_document_preview(doc_id: str):
+    """Return structured in-app preview data for Excel, CSV, DOCX, PPTX, and text files."""
+    settings = get_settings()
+    matches = list(settings.files_dir.glob(f"{doc_id}_*"))
+    if not matches:
+        raise HTTPException(
+            status_code=404,
+            detail="Original file not available for this document.",
+        )
+    target = matches[0]
+    ext = target.suffix.lower()
+    display_name = target.name.split("_", 1)[1] if "_" in target.name else target.name
+
+    if ext == ".xlsx":
+        from openpyxl import load_workbook
+
+        wb = load_workbook(target, data_only=True, read_only=True)
+        sheets = []
+        for sheet_name in wb.sheetnames:
+            ws = wb[sheet_name]
+            rows = []
+            for r_idx, row in enumerate(ws.iter_rows(values_only=True)):
+                if r_idx >= 500:
+                    break
+                vals = ["" if v is None else str(v) for v in row]
+                # Trim trailing empty cells per row
+                while vals and vals[-1] == "":
+                    vals.pop()
+                if vals:
+                    rows.append(vals)
+            max_cols = max((len(r) for r in rows), default=0)
+            padded = [r + [""] * (max_cols - len(r)) for r in rows]
+            sheets.append({"name": sheet_name, "rows": padded, "truncated": ws.max_row and ws.max_row > 500})
+        wb.close()
+        return {"type": "sheets", "filename": display_name, "sheets": sheets}
+
+    if ext == ".csv":
+        raw_text = target.read_text(encoding="utf-8", errors="replace")
+        rows = list(csv.reader(io.StringIO(raw_text)))[:500]
+        max_cols = max((len(r) for r in rows), default=0)
+        padded = [r + [""] * (max_cols - len(r)) for r in rows]
+        return {
+            "type": "sheets",
+            "filename": display_name,
+            "sheets": [{"name": display_name, "rows": padded, "truncated": False}],
+        }
+
+    if ext == ".docx":
+        preview_pdf = settings.data_dir / "previews" / f"{doc_id}.pdf"
+        if await asyncio.to_thread(_convert_office_to_pdf, target, preview_pdf):
+            return {"type": "pdf", "filename": display_name, "url": f"/api/documents/{doc_id}/preview.pdf"}
+
+        from docx import Document as DocxDocument
+
+        doc = DocxDocument(target)
+        blocks = []
+        for p in doc.paragraphs:
+            if p.text.strip():
+                blocks.append({"kind": "heading" if p.style.name.startswith("Heading") else "p", "text": p.text})
+        for tbl in doc.tables:
+            t_rows = [[c.text.strip() for c in r.cells] for r in tbl.rows]
+            if t_rows:
+                blocks.append({"kind": "table", "rows": t_rows})
+        return {"type": "docx", "filename": display_name, "blocks": blocks}
+
+    if ext == ".pptx":
+        preview_pdf = settings.data_dir / "previews" / f"{doc_id}.pdf"
+        if await asyncio.to_thread(_convert_office_to_pdf, target, preview_pdf):
+            return {"type": "pdf", "filename": display_name, "url": f"/api/documents/{doc_id}/preview.pdf"}
+
+        from pptx import Presentation
+
+        prs = Presentation(target)
+        slides = []
+        for idx, slide in enumerate(prs.slides, start=1):
+            texts = []
+            tables = []
+            for shape in slide.shapes:
+                if shape.has_text_frame:
+                    t = shape.text_frame.text.strip()
+                    if t:
+                        texts.append(t)
+                if shape.has_table:
+                    t_rows = [[c.text.strip() for c in r.cells] for r in shape.table.rows]
+                    if t_rows:
+                        tables.append(t_rows)
+            slides.append({"number": idx, "texts": texts, "tables": tables})
+        return {"type": "pptx", "filename": display_name, "slides": slides}
+
+    if ext in (".md", ".txt", ".json", ".html", ".htm"):
+        text = target.read_text(encoding="utf-8", errors="replace")
+        if ext == ".json":
+            try:
+                text = json.dumps(json.loads(text), indent=2, ensure_ascii=False)
+            except Exception:
+                pass
+        return {"type": "text", "ext": ext, "filename": display_name, "content": text[:100000]}
+
+    return {"type": "native", "filename": display_name, "url": f"/api/documents/{doc_id}/file"}
 
 
 @router.get("/documents/{doc_id}/file")
@@ -186,6 +499,7 @@ async def chat_stream(req: ChatRequest):
 
     NODE_LABELS = {
         "router": "Route query",
+        "sql_query": "Query spreadsheet (DuckDB SQL)",
         "retrieve": "Hybrid search + FlashRank rerank",
         "grade_documents": "Grade chunk relevance",
         "rewrite_query": "Rewrite query",
@@ -198,6 +512,7 @@ async def chat_stream(req: ChatRequest):
         final_route = "direct"
         final_citations: list[dict] = []
         final_timings: dict[str, float] = {}
+        trace_steps: list[dict] = []
         in_think_block = False
 
         try:
@@ -238,6 +553,9 @@ async def chat_stream(req: ChatRequest):
                             yield _sse_event("citations", {"citations": final_citations})
                         if "timings_ms" in output:
                             final_timings = output["timings_ms"]
+                    trace_steps.append(
+                        {"node": name, "label": NODE_LABELS[name], "detail": detail}
+                    )
                     yield _sse_event(
                         "status",
                         {"node": name, "phase": "done", "label": NODE_LABELS[name], "detail": detail},
@@ -258,6 +576,28 @@ async def chat_stream(req: ChatRequest):
                             continue
                         if token:
                             yield _sse_event("token", {"token": token})
+
+            total_ms = float(sum(final_timings.values())) if final_timings else 0.0
+            try:
+                snap = await graph_manager.graph.aget_state(config)
+                msgs = (snap.values or {}).get("messages", []) if snap else []
+                assistant_count = sum(
+                    1
+                    for m in msgs
+                    if isinstance(m, AIMessage)
+                    and (m.content if isinstance(m.content, str) else str(m.content))
+                )
+                if assistant_count > 0:
+                    await graph_manager.save_message_trace(
+                        thread_id=req.thread_id,
+                        msg_index=assistant_count - 1,
+                        steps=trace_steps,
+                        duration_ms=total_ms,
+                        route=final_route,
+                        citations=final_citations,
+                    )
+            except Exception:
+                pass
 
             yield _sse_event(
                 "done",
@@ -318,12 +658,25 @@ async def get_thread_history(thread_id: str):
     snapshot = await graph_manager.graph.aget_state(config)
     raw_messages = (snapshot.values or {}).get("messages", []) if snapshot else []
 
+    traces = await graph_manager.get_thread_traces(thread_id)
     history: list[ThreadMessage] = []
+    assistant_idx = 0
     for msg in raw_messages:
         content = msg.content if isinstance(msg.content, str) else str(msg.content)
         if isinstance(msg, HumanMessage):
             history.append(ThreadMessage(role="user", content=content))
         elif isinstance(msg, AIMessage) and content:
-            history.append(ThreadMessage(role="assistant", content=content))
+            meta = traces.get(assistant_idx, {})
+            history.append(
+                ThreadMessage(
+                    role="assistant",
+                    content=content,
+                    trace_steps=meta.get("trace_steps", []),
+                    duration_ms=meta.get("duration_ms"),
+                    route=meta.get("route") or None,
+                    citations=meta.get("citations", []),
+                )
+            )
+            assistant_idx += 1
 
     return ThreadHistoryResponse(thread_id=thread_id, messages=history)

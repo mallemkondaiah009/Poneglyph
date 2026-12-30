@@ -34,3 +34,6 @@ pillow>=10.4.0
 
 # Web Search Tool
 duckduckgo-search>=6.3.5
+
+# Analytical Tabular / SQL Tool (Excel & CSV)
+duckdb>=1.1.0

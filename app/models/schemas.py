@@ -5,6 +5,10 @@ from pydantic import BaseModel, Field, HttpUrl
 class IngestUrlRequest(BaseModel):
     url: HttpUrl
     replace_existing: bool = False
+    # 0 = dynamic full-site crawl (safety ceilings enforced internally)
+    max_pages: int = Field(default=0, ge=0, le=500)
+    max_depth: int = Field(default=0, ge=0, le=10)
+    max_images: int = Field(default=0, ge=0, le=1000)
 
 
 class IngestEvent(BaseModel):
@@ -75,9 +79,19 @@ class ChatResponse(BaseModel):
     timings_ms: dict[str, float] = Field(default_factory=dict)
 
 
+class TraceStep(BaseModel):
+    node: str
+    label: str
+    detail: str = ""
+
+
 class ThreadMessage(BaseModel):
     role: Literal["user", "assistant"]
     content: str
+    trace_steps: list[TraceStep] = Field(default_factory=list)
+    duration_ms: Optional[float] = None
+    route: Optional[str] = None
+    citations: list[Citation] = Field(default_factory=list)
 
 
 class ThreadSummary(BaseModel):

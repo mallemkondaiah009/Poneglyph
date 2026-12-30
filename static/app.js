@@ -63,6 +63,7 @@ const el = {
   docViewerTitle: document.getElementById("docViewerTitle"),
   docViewerNewTab: document.getElementById("docViewerNewTab"),
   docViewerFrame: document.getElementById("docViewerFrame"),
+  docViewerRich: document.getElementById("docViewerRich"),
   closeDocViewerBtn: document.getElementById("closeDocViewerBtn"),
   confirmModal: document.getElementById("confirmModal"),
   confirmTitle: document.getElementById("confirmTitle"),
@@ -79,7 +80,130 @@ const el = {
   renameForm: document.getElementById("renameForm"),
   renameInput: document.getElementById("renameInput"),
   renameCancelBtn: document.getElementById("renameCancelBtn"),
+  ingestModal: document.getElementById("ingestModal"),
+  ingestStatusTag: document.getElementById("ingestStatusTag"),
+  ingestSourceTitle: document.getElementById("ingestSourceTitle"),
+  ingestPct: document.getElementById("ingestPct"),
+  ingestBgBtn: document.getElementById("ingestBgBtn"),
+  closeIngestModalBtn: document.getElementById("closeIngestModalBtn"),
+  ingestModalBody: document.getElementById("ingestModalBody"),
 };
+
+let activeIngestTab = "activity";
+let latestJobSnapshot = null;
+
+function openIngestModal() {
+  el.ingestModal.classList.remove("hidden");
+}
+
+function closeIngestModal() {
+  el.ingestModal.classList.add("hidden");
+}
+
+function renderIngestModal(job) {
+  latestJobSnapshot = job;
+  const pct = Math.max(0, Math.min(100, job.progress || 0));
+  const isDone = job.status === "completed";
+  const isErr = job.status === "failed";
+
+  el.ingestStatusTag.textContent = isErr ? "Failed" : isDone ? "Ready" : "Processing";
+  el.ingestSourceTitle.textContent = job.source;
+  el.ingestPct.textContent = `${pct}%`;
+
+  const stageIdx = isDone
+    ? 4
+    : job.status === "indexing"
+    ? 3
+    : job.status === "captioning"
+    ? (pct >= 72 ? 2 : 1)
+    : 0;
+  const stages = ["Parse", "Extract & OCR", "Chunk", "Index"];
+  const stepperHtml = stages
+    .map((name, i) => {
+      const cls = i < stageIdx ? "done" : i === stageIdx && !isErr ? "active" : "";
+      const icon = i < stageIdx ? "✓" : String(i + 1);
+      return `<div class="stepper-step ${cls}"><span class="stepper-dot">${icon}</span><span>${name}</span></div>`;
+    })
+    .join("");
+
+  const previews = job.chunk_previews || [];
+  const imgPreviews = previews.filter((p) => p.type === "image");
+  const tblPreviews = previews.filter((p) => p.type === "table");
+  const txtPreviews = previews.filter((p) => p.type === "text");
+
+  let panelHtml = "";
+  if (activeIngestTab === "activity") {
+    panelHtml = `<div class="pipeline-terminal" style="max-height:none;flex:1;">${(job.events || [])
+      .map(
+        (ev) =>
+          `<div class="pipeline-event ${ev.status}"><span class="ev-dot"></span><span class="ev-time">${ev.time}</span><span><strong>${_escapeHtml(ev.label)}</strong>${ev.detail ? ` — ${_escapeHtml(ev.detail)}` : ""}</span></div>`
+      )
+      .join("") || `<div class="empty-subtle">${_escapeHtml(job.stage || job.status)}</div>`}</div>`;
+  } else if (activeIngestTab === "images") {
+    panelHtml = imgPreviews.length
+      ? `<div class="ingest-img-grid">${imgPreviews
+          .map(
+            (p) => `
+            <div class="ingest-img-card">
+              ${p.image_url ? `<img src="${p.image_url}" alt="Extracted figure" data-zoom="1" />` : ""}
+              <div class="ingest-img-caption">${p.page ? `p.${p.page} · ` : ""}${_escapeHtml(p.snippet || "")}</div>
+            </div>`
+          )
+          .join("")}</div>`
+      : `<div class="empty-subtle">No extracted images yet...</div>`;
+  } else if (activeIngestTab === "tables") {
+    panelHtml = tblPreviews.length
+      ? tblPreviews
+          .map(
+            (p) => `
+            <div class="ingest-table-card">
+              ${p.page ? `<span class="slide-label">Page ${p.page}</span>` : ""}
+              ${p.table_image_url ? `<img src="${p.table_image_url}" alt="Table snapshot" data-zoom="1" />` : ""}
+              <div class="evidence-snippet">${renderMarkdown(p.snippet || "")}</div>
+            </div>`
+          )
+          .join("")
+      : `<div class="empty-subtle">No extracted tables yet...</div>`;
+  } else {
+    panelHtml = txtPreviews.length
+      ? txtPreviews
+          .map((p) => `<div class="ingest-text-card">${_escapeHtml(p.snippet || "")}</div>`)
+          .join("")
+      : `<div class="empty-subtle">No text chunks yet...</div>`;
+  }
+
+  el.ingestModalBody.innerHTML = `
+    <div class="pipeline-bar"><div class="pipeline-fill" style="width:${pct}%"></div></div>
+    <div class="pipeline-stepper">${stepperHtml}</div>
+    <div class="pipeline-kpis">
+      <div class="pipeline-kpi"><span>Tables</span><strong>${job.tables_found || job.table_chunks || 0}</strong></div>
+      <div class="pipeline-kpi"><span>Figures</span><strong>${job.images_found || job.image_chunks || 0}</strong></div>
+      <div class="pipeline-kpi"><span>Chunks</span><strong>${job.chunks_added || previews.length || 0}</strong></div>
+    </div>
+    <div class="ingest-tabs">
+      <button type="button" class="ingest-tab${activeIngestTab === "activity" ? " active" : ""}" data-itab="activity">Activity</button>
+      <button type="button" class="ingest-tab${activeIngestTab === "images" ? " active" : ""}" data-itab="images">Images (${imgPreviews.length})</button>
+      <button type="button" class="ingest-tab${activeIngestTab === "tables" ? " active" : ""}" data-itab="tables">Tables (${tblPreviews.length})</button>
+      <button type="button" class="ingest-tab${activeIngestTab === "text" ? " active" : ""}" data-itab="text">Text (${txtPreviews.length})</button>
+    </div>
+    <div class="ingest-panel">${panelHtml}</div>
+  `;
+
+  el.ingestModalBody.querySelectorAll(".ingest-tab").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      activeIngestTab = btn.dataset.itab;
+      if (latestJobSnapshot) renderIngestModal(latestJobSnapshot);
+    });
+  });
+
+  el.ingestModalBody.querySelectorAll('[data-zoom="1"]').forEach((img) => {
+    img.addEventListener("click", () => {
+      el.modalImg.src = img.src;
+      el.modalCaption.textContent = job.source;
+      el.imageModal.classList.remove("hidden");
+    });
+  });
+}
 
 let menuTargetThread = null;
 let renameTargetThread = null;
@@ -181,7 +305,11 @@ function isMobile() {
 }
 
 function setEmptyState(isEmpty) {
+  state.hasMessages = !isEmpty;
   el.appShell.classList.toggle("is-empty", isEmpty);
+  if (el.chatInput) {
+    el.chatInput.placeholder = isEmpty ? "How can I help you today?" : "Write a message...";
+  }
 }
 
 function toggleSidebar() {
@@ -198,12 +326,24 @@ function closeMobileSidebar() {
   el.sidebarBackdrop.classList.add("hidden");
 }
 
+function syncHash() {
+  const target = state.view === "library"
+    ? "#/library"
+    : state.hasMessages
+    ? `#/chat/${encodeURIComponent(state.threadId)}`
+    : "#/";
+  if (window.location.hash !== target) {
+    history.replaceState(null, "", target);
+  }
+}
+
 function openLibrary() {
   state.view = "library";
   closeSourcesDrawer();
   el.chatWorkspace.classList.add("hidden");
   el.libraryPage.classList.remove("hidden");
   el.libraryBtn.classList.add("active");
+  syncHash();
 }
 
 function closeLibrary() {
@@ -211,6 +351,7 @@ function closeLibrary() {
   el.libraryPage.classList.add("hidden");
   el.chatWorkspace.classList.remove("hidden");
   el.libraryBtn.classList.remove("active");
+  syncHash();
 }
 
 function openSourcesDrawer() {
@@ -221,24 +362,193 @@ function closeSourcesDrawer() {
   el.evidenceDrawer.classList.remove("open");
 }
 
-function openDocViewer(docId, title) {
-  const url = `/api/documents/${encodeURIComponent(docId)}/file`;
+function _escapeHtml(s) {
+  return String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+}
+
+function _colLetter(idx) {
+  let s = "";
+  let n = idx + 1;
+  while (n > 0) {
+    const r = (n - 1) % 26;
+    s = String.fromCharCode(65 + r) + s;
+    n = Math.floor((n - 1) / 26);
+  }
+  return s;
+}
+
+function _renderSheetTable(rows, filterText = "") {
+  if (!rows || !rows.length) return `<div class="empty-subtle">Empty sheet</div>`;
+  const [header, ...body] = rows;
+  const q = filterText.trim().toLowerCase();
+  const filtered = q
+    ? body.filter((r) => r.some((c) => String(c).toLowerCase().includes(q)))
+    : body;
+
+  const colRow = `<tr class="excel-col-letters"><th class="sheet-corner"></th>${header
+    .map((_, i) => `<th>${_colLetter(i)}</th>`)
+    .join("")}</tr>`;
+  const headerRow = `<tr class="excel-header-row"><th class="sheet-row-num">1</th>${header
+    .map((c) => `<th>${_escapeHtml(c)}</th>`)
+    .join("")}</tr>`;
+  const thead = `<thead>${colRow}${headerRow}</thead>`;
+  const tbody = `<tbody>${filtered
+    .map(
+      (r, idx) =>
+        `<tr><td class="sheet-row-num">${idx + 2}</td>${r
+          .map((c) => `<td title="${_escapeHtml(c)}">${_escapeHtml(c)}</td>`)
+          .join("")}</tr>`
+    )
+    .join("")}</tbody>`;
+  return `<div class="sheet-table-wrap"><table class="sheet-table excel-grid">${thead}${tbody}</table></div>`;
+}
+
+async function openDocViewer(docId, title) {
+  const fileUrl = `/api/documents/${encodeURIComponent(docId)}/file`;
+  const ext = (title || "").split(".").pop().toLowerCase();
+  const isNative = ["pdf", "png", "jpg", "jpeg", "webp", "bmp", "tiff", "gif"].includes(ext);
+
   el.docViewerTitle.textContent = title;
-  el.docViewerNewTab.href = url;
-  el.docViewerFrame.src = url;
+  el.docViewerNewTab.href = fileUrl;
+  el.docViewerNewTab.textContent = isNative ? "Open in new tab" : "Download file";
   el.docViewerModal.classList.remove("hidden");
+
+  if (isNative) {
+    el.docViewerRich.classList.add("hidden");
+    el.docViewerRich.innerHTML = "";
+    el.docViewerFrame.classList.remove("hidden");
+    el.docViewerFrame.src = fileUrl;
+    return;
+  }
+
+  // Rich in-app preview for Excel, CSV, DOCX, PPTX, MD, TXT, JSON
+  el.docViewerFrame.classList.add("hidden");
+  el.docViewerFrame.src = "";
+  el.docViewerRich.classList.remove("hidden");
+  el.docViewerRich.innerHTML = `<div class="empty-subtle">Loading preview...</div>`;
+
+  try {
+    const res = await fetch(`/api/documents/${encodeURIComponent(docId)}/preview`);
+    if (!res.ok) throw new Error("Preview unavailable");
+    const data = await res.json();
+
+    if (data.type === "pdf" && data.url) {
+      el.docViewerRich.classList.add("hidden");
+      el.docViewerRich.innerHTML = "";
+      el.docViewerFrame.classList.remove("hidden");
+      el.docViewerFrame.src = data.url;
+      return;
+    }
+
+    if (data.type === "sheets") {
+      const sheets = data.sheets || [];
+      if (!sheets.length) {
+        el.docViewerRich.innerHTML = `<div class="empty-subtle">No rows found in workbook.</div>`;
+        return;
+      }
+      let activeIdx = 0;
+      const toolbarHtml = `
+        <div class="excel-toolbar">
+          <input type="text" id="excelFilterInput" class="excel-filter-input" placeholder="Search rows in sheet..." autocomplete="off" />
+          <span id="excelMetaBadge" class="excel-meta-badge"></span>
+        </div>
+      `;
+      const tabsHtml = `<div class="excel-bottom-bar">${sheets
+        .map(
+          (s, i) =>
+            `<button type="button" class="sheet-tab-btn${i === 0 ? " active" : ""}" data-sheet-idx="${i}">${_escapeHtml(s.name)}</button>`
+        )
+        .join("")}</div>`;
+
+      el.docViewerRich.innerHTML = `${toolbarHtml}<div id="sheetContainer" style="flex:1;min-height:0;display:flex;flex-direction:column;"></div>${tabsHtml}`;
+      const container = document.getElementById("sheetContainer");
+      const metaBadge = document.getElementById("excelMetaBadge");
+      const filterInput = document.getElementById("excelFilterInput");
+
+      const updateSheet = () => {
+        const s = sheets[activeIdx];
+        const rows = s.rows || [];
+        const cols = rows[0] ? rows[0].length : 0;
+        const dataRows = Math.max(0, rows.length - 1);
+        metaBadge.textContent = `${dataRows} rows · ${cols} columns`;
+        container.innerHTML = _renderSheetTable(rows, filterInput.value);
+      };
+      updateSheet();
+
+      filterInput.addEventListener("input", updateSheet);
+      el.docViewerRich.querySelectorAll(".sheet-tab-btn").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          el.docViewerRich.querySelectorAll(".sheet-tab-btn").forEach((b) => b.classList.remove("active"));
+          btn.classList.add("active");
+          activeIdx = Number(btn.dataset.sheetIdx);
+          filterInput.value = "";
+          updateSheet();
+        });
+      });
+    } else if (data.type === "docx") {
+      el.docViewerRich.innerHTML = (data.blocks || [])
+        .map((b) => {
+          if (b.kind === "heading") return `<h3 class="rich-doc-heading">${_escapeHtml(b.text)}</h3>`;
+          if (b.kind === "table") return _renderSheetTable(b.rows);
+          return `<p class="rich-doc-p">${_escapeHtml(b.text)}</p>`;
+        })
+        .join("");
+    } else if (data.type === "pptx") {
+      el.docViewerRich.innerHTML = (data.slides || [])
+        .map(
+          (sl) => `
+          <div class="slide-card">
+            <span class="slide-label">Slide ${sl.number}</span>
+            ${(sl.texts || []).map((t) => `<p class="rich-doc-p">${_escapeHtml(t)}</p>`).join("")}
+            ${(sl.tables || []).map((rows) => _renderSheetTable(rows)).join("")}
+          </div>`
+        )
+        .join("");
+    } else if (data.type === "text") {
+      if (data.ext === ".md") {
+        el.docViewerRich.innerHTML = `<div class="msg-body">${renderMarkdown(data.content || "")}</div>`;
+      } else {
+        el.docViewerRich.innerHTML = `<pre class="rich-code">${_escapeHtml(data.content || "")}</pre>`;
+      }
+    } else {
+      el.docViewerRich.innerHTML = `<div class="empty-subtle">Preview not available. Use "Download file" above.</div>`;
+    }
+  } catch (err) {
+    el.docViewerRich.innerHTML = `<div class="empty-subtle">Could not load preview. Click "Download file" above.</div>`;
+  }
 }
 
 function closeDocViewer() {
   el.docViewerModal.classList.add("hidden");
   el.docViewerFrame.src = "";
+  el.docViewerRich.innerHTML = "";
 }
 
 function renderMarkdown(text) {
   if (window.marked && typeof window.marked.parse === "function") {
-    return window.marked.parse(text, { gfm: true, breaks: true });
+    const html = window.marked.parse(text, { gfm: true, breaks: true });
+    // Wrap tables in a horizontal-scroll container for responsive crisp layout
+    return html
+      .replace(/<table(\s|>)/g, '<div class="table-scroll-wrap"><table$1')
+      .replace(/<\/table>/g, "</table></div>");
   }
   return text.replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/\n/g, "<br>");
+}
+
+function attachCopyButton(footerEl, getText) {
+  const btn = document.createElement("button");
+  btn.type = "button";
+  btn.className = "msg-copy-btn";
+  btn.title = "Copy response";
+  btn.innerHTML = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg><span>Copy</span>`;
+  btn.addEventListener("click", () => {
+    const txt = getText();
+    if (!txt) return;
+    navigator.clipboard.writeText(txt).then(() => {
+      showToast("Copied to clipboard.", "success");
+    });
+  });
+  footerEl.prepend(btn);
 }
 
 function linkInlineCitations(html) {
@@ -248,8 +558,19 @@ function linkInlineCitations(html) {
 }
 
 function autoResizeTextarea() {
-  el.chatInput.style.height = "auto";
-  el.chatInput.style.height = Math.min(el.chatInput.scrollHeight, 180) + "px";
+  const ta = el.chatInput;
+  const val = ta.value;
+  if (!val) {
+    el.chatForm.classList.remove("is-multiline");
+    ta.style.height = "auto";
+    return;
+  }
+  ta.style.height = "auto";
+  const nextH = Math.min(ta.scrollHeight, 220);
+  const isMulti = val.includes("\n") || ta.scrollHeight > 44;
+  el.chatForm.classList.toggle("is-multiline", isMulti);
+  ta.style.height = "auto";
+  ta.style.height = Math.min(ta.scrollHeight, 220) + "px";
 }
 
 async function refreshThreads() {
@@ -327,6 +648,7 @@ function renderThreadList() {
 }
 
 function startNewChat() {
+  state.hasMessages = false;
   closeLibrary();
   state.threadId = "chat-" + Math.random().toString(36).slice(2, 8);
   el.chatColumn.innerHTML = "";
@@ -335,6 +657,7 @@ function startNewChat() {
   closeSourcesDrawer();
   setEmptyState(true);
   renderThreadList();
+  syncHash();
   el.chatInput.focus();
 }
 
@@ -406,9 +729,33 @@ function renderDocList() {
     if (doc.image_chunks) metaParts.push(`${doc.image_chunks} image${doc.image_chunks === 1 ? "" : "s"}`);
     if (!metaParts.length) metaParts.push(doc.source_type === "web" ? "Web page" : `${doc.chunk_count} chunks`);
 
-    const previewHtml = doc.preview_url
-      ? `<img src="${doc.preview_url}" alt="${doc.source}" loading="lazy" />`
-      : `
+    const ext = (doc.source || "").split(".").pop().toLowerCase();
+    const isSheet = ["xlsx", "csv"].includes(ext);
+    const hasThumbEndpoint = ["pdf", "pptx", "docx", "png", "jpg", "jpeg", "webp", "bmp", "tiff"].includes(ext);
+
+    let previewHtml = "";
+    if (isSheet) {
+      previewHtml = `
+        <div class="gallery-sheet" data-sheet-thumb="${doc.doc_id}">
+          <div class="sheet-title">${doc.source}</div>
+          <div class="sheet-line mid"></div>
+          <div class="sheet-line"></div>
+          <span class="sheet-ext">${badge.label}</span>
+        </div>
+      `;
+    } else if (hasThumbEndpoint) {
+      previewHtml = `<img src="/api/documents/${encodeURIComponent(doc.doc_id)}/thumbnail" alt="${doc.source}" loading="lazy" onerror="this.style.display='none';this.nextElementSibling.classList.remove('hidden');" />
+        <div class="gallery-sheet hidden">
+          <div class="sheet-title">${doc.source}</div>
+          <div class="sheet-line mid"></div>
+          <div class="sheet-line"></div>
+          <div class="sheet-line short"></div>
+          <span class="sheet-ext">${badge.label}</span>
+        </div>`;
+    } else if (doc.preview_url) {
+      previewHtml = `<img src="${doc.preview_url}" alt="${doc.source}" loading="lazy" />`;
+    } else {
+      previewHtml = `
         <div class="gallery-sheet">
           <div class="sheet-title">${doc.source}</div>
           <div class="sheet-line mid"></div>
@@ -417,6 +764,7 @@ function renderDocList() {
           <span class="sheet-ext">${badge.label}</span>
         </div>
       `;
+    }
 
     card.innerHTML = `
       <div class="gallery-preview">${previewHtml}</div>
@@ -474,13 +822,73 @@ function renderDocList() {
     });
 
     el.docList.appendChild(card);
+
+    // Populate real miniature spreadsheet table preview asynchronously
+    if (isSheet) {
+      const slot = card.querySelector(`[data-sheet-thumb="${doc.doc_id}"]`);
+      if (slot) {
+        fetch(`/api/documents/${encodeURIComponent(doc.doc_id)}/preview`)
+          .then((r) => (r.ok ? r.json() : null))
+          .then((data) => {
+            const firstSheet = data && data.sheets && data.sheets[0];
+            if (!firstSheet || !firstSheet.rows || !firstSheet.rows.length) return;
+            const rows = firstSheet.rows.slice(0, 5).map((r) => r.slice(0, 4));
+            const [head, ...body] = rows;
+            const tableHtml = `
+              <div class="mini-sheet-bar">${_escapeHtml(firstSheet.name)}</div>
+              <table class="mini-sheet-table">
+                <thead><tr>${head.map((c) => `<th>${_escapeHtml(c)}</th>`).join("")}</tr></thead>
+                <tbody>${body.map((r) => `<tr>${r.map((c) => `<td>${_escapeHtml(c)}</td>`).join("")}</tr>`).join("")}</tbody>
+              </table>
+            `;
+            slot.className = "mini-sheet-preview";
+            slot.innerHTML = tableHtml;
+          })
+          .catch(() => {});
+      }
+    }
   }
+}
+
+let pipelineDismissTimer = null;
+
+function dismissPipelineCard() {
+  if (pipelineDismissTimer) {
+    clearTimeout(pipelineDismissTimer);
+    pipelineDismissTimer = null;
+  }
+  el.jobStatus.classList.add("fade-out");
+  setTimeout(() => {
+    el.jobStatus.classList.add("hidden");
+    el.jobStatus.classList.remove("fade-out", "is-complete", "is-error");
+  }, 320);
 }
 
 function renderPipelineCard(job) {
   const pct = Math.max(0, Math.min(100, job.progress || 0));
+  const isDone = job.status === "completed";
+  const isErr = job.status === "failed";
+  const statusTag = isErr ? "Failed" : isDone ? "Ready" : "Processing";
+
+  // 4-stage pipeline stepper
+  const stageIdx = isDone
+    ? 4
+    : job.status === "indexing"
+    ? 3
+    : job.status === "captioning"
+    ? (pct >= 72 ? 2 : 1)
+    : 0;
+  const stages = ["Parse", "Extract & OCR", "Chunk", "Index"];
+  const stepperHtml = stages
+    .map((name, i) => {
+      const cls = i < stageIdx ? "done" : i === stageIdx && !isErr ? "active" : "";
+      const icon = i < stageIdx ? "✓" : String(i + 1);
+      return `<div class="stepper-step ${cls}"><span class="stepper-dot">${icon}</span><span>${name}</span></div>`;
+    })
+    .join("");
+
   const eventsHtml = (job.events || [])
-    .slice(-8)
+    .slice(-7)
     .map(
       (ev) => `
       <div class="pipeline-event ${ev.status}">
@@ -496,36 +904,49 @@ function renderPipelineCard(job) {
         .slice(-3)
         .map(
           (p) =>
-            `<div class="preview-chip"><span class="badge ${p.type}" style="margin-right:4px;">${p.type}</span>${p.page ? `p.${p.page} · ` : ""}${p.snippet}</div>`
+            `<div class="preview-chip"><span class="badge ${p.type}" style="margin-right:6px;">${p.type}</span>${p.page ? `p.${p.page} · ` : ""}${p.snippet}</div>`
         )
         .join("")}</div>`
     : "";
 
-  const statsParts = [];
-  if (job.tables_found) statsParts.push(`${job.tables_found} tables`);
-  if (job.images_found) statsParts.push(`${job.images_found} figures`);
-  if (job.chunks_added) statsParts.push(`${job.chunks_added} chunks`);
-
-  el.jobStatus.className = `pipeline-card${job.status === "failed" ? " error" : ""}`;
+  el.jobStatus.className = `pipeline-card${isDone ? " is-complete" : ""}${isErr ? " is-error" : ""}`;
   el.jobStatus.innerHTML = `
     <div class="pipeline-head">
-      <span class="pipeline-source" title="${job.source}">${job.source}</span>
-      <span class="pipeline-pct">${pct}%</span>
+      <div class="pipeline-head-left">
+        <span class="pipeline-status-tag">${statusTag}</span>
+        <span class="pipeline-source" title="${job.source}">${job.source}</span>
+      </div>
+      <div class="pipeline-head-right">
+        <span class="pipeline-pct">${pct}%</span>
+        <button type="button" class="pipeline-dismiss" title="Dismiss" aria-label="Dismiss">&times;</button>
+      </div>
     </div>
     <div class="pipeline-bar"><div class="pipeline-fill" style="width:${pct}%"></div></div>
-    ${statsParts.length ? `<div class="pipeline-stats">${statsParts.join(" · ")}</div>` : ""}
-    <div class="pipeline-events">${eventsHtml || `<div class="pipeline-event"><span class="ev-dot"></span><span>${job.stage || job.status}</span></div>`}</div>
+    <div class="pipeline-stepper">${stepperHtml}</div>
+    <div class="pipeline-kpis">
+      <div class="pipeline-kpi"><span>Tables</span><strong>${job.tables_found || job.table_chunks || 0}</strong></div>
+      <div class="pipeline-kpi"><span>Figures</span><strong>${job.images_found || job.image_chunks || 0}</strong></div>
+      <div class="pipeline-kpi"><span>Chunks</span><strong>${job.chunks_added || (job.chunk_previews || []).length || 0}</strong></div>
+    </div>
+    <div class="pipeline-terminal">${eventsHtml || `<div class="pipeline-event"><span class="ev-dot"></span><span>${job.stage || job.status}</span></div>`}</div>
     ${previewsHtml}
   `;
+  const dismissBtn = el.jobStatus.querySelector(".pipeline-dismiss");
+  if (dismissBtn) dismissBtn.addEventListener("click", dismissPipelineCard);
 }
 
 async function pollJob(jobId) {
-  el.jobStatus.classList.remove("hidden");
+  if (pipelineDismissTimer) {
+    clearTimeout(pipelineDismissTimer);
+    pipelineDismissTimer = null;
+  }
+  activeIngestTab = "activity";
+  openIngestModal();
+  el.jobStatus.classList.remove("hidden", "fade-out", "is-complete", "is-error");
   el.activeJobPill.classList.remove("hidden");
-  while (true) {
-    const res = await fetch(`/api/ingest/status/${jobId}`);
-    const job = await res.json();
+  const handleJobUpdate = async (job) => {
     renderPipelineCard(job);
+    renderIngestModal(job);
     el.activeJobPill.textContent = `${job.progress || 0}% · ${job.stage || job.status}`;
 
     if (job.status === "completed") {
@@ -533,19 +954,52 @@ async function pollJob(jobId) {
       el.activeJobPill.classList.add("hidden");
       if (job.duplicate) {
         showToast(`${job.source} is already indexed.`, "info");
-        setTimeout(() => el.jobStatus.classList.add("hidden"), 4000);
       } else {
         showToast(`${job.source} indexed (${job.chunks_added} chunks).`, "success");
       }
-      break;
+      // Smoothly auto-dismiss background card after 4.5s (modal stays open if user is inspecting tabs)
+      pipelineDismissTimer = setTimeout(dismissPipelineCard, 4500);
+      return true;
     }
     if (job.status === "failed") {
       el.activeJobPill.textContent = "Upload failed";
       showToast(`Failed to index ${job.source}.`, "error");
-      break;
+      return true;
     }
-    await new Promise((r) => setTimeout(r, 900));
-  }
+    return false;
+  };
+
+  // Stream live updates via SSE (zero polling overhead)
+  await new Promise((resolve) => {
+    let finished = false;
+    const es = new EventSource(`/api/ingest/stream/${encodeURIComponent(jobId)}`);
+    const closeAndResolve = () => {
+      if (finished) return;
+      finished = true;
+      es.close();
+      resolve();
+    };
+
+    es.onmessage = async (event) => {
+      try {
+        const job = JSON.parse(event.data);
+        const done = await handleJobUpdate(job);
+        if (done) closeAndResolve();
+      } catch (_) {}
+    };
+
+    es.onerror = async () => {
+      // Check persisted SQLite status if SSE drops (e.g. server restart)
+      closeAndResolve();
+      try {
+        const res = await fetch(`/api/ingest/status/${encodeURIComponent(jobId)}`);
+        if (res.ok) {
+          const job = await res.json();
+          await handleJobUpdate(job);
+        }
+      } catch (_) {}
+    };
+  });
 }
 
 async function uploadFiles(files) {
@@ -676,12 +1130,13 @@ function appendMessage(role, content = "") {
   } else {
     div.innerHTML = `
       <div class="trace-box hidden">
-        <button type="button" class="trace-toggle">
-          <span class="trace-toggle-left">
-            <span class="pulse-dot"></span>
-            <span class="trace-summary">Working...</span>
+        <button type="button" class="trace-toggle" aria-expanded="true">
+          <span class="trace-summary">Thinking...</span>
+          <span class="trace-chevron" aria-hidden="true">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+              <polyline points="6 9 12 15 18 9"/>
+            </svg>
           </span>
-          <span class="trace-chevron">▾</span>
         </button>
         <div class="trace-steps"></div>
       </div>
@@ -694,7 +1149,8 @@ function appendMessage(role, content = "") {
     const chevron = div.querySelector(".trace-chevron");
     toggle.addEventListener("click", () => {
       const collapsed = stepsEl.classList.toggle("hidden");
-      chevron.textContent = collapsed ? "▸" : "▾";
+      chevron.classList.toggle("is-collapsed", collapsed);
+      toggle.setAttribute("aria-expanded", String(!collapsed));
     });
   }
   el.chatColumn.appendChild(div);
@@ -708,18 +1164,20 @@ async function sendMessage(query) {
   }
 
   appendMessage("user", query);
+  syncHash();
   const assistantEl = appendMessage("assistant");
   const traceBoxEl = assistantEl.querySelector(".trace-box");
   const traceSummaryEl = assistantEl.querySelector(".trace-summary");
   const traceStepsEl = assistantEl.querySelector(".trace-steps");
   const traceChevronEl = assistantEl.querySelector(".trace-chevron");
-  const traceDotEl = assistantEl.querySelector(".pulse-dot");
+  const traceToggleEl = assistantEl.querySelector(".trace-toggle");
   const bodyEl = assistantEl.querySelector(".msg-body");
   const inlineSourcesEl = assistantEl.querySelector(".inline-sources");
   const footerEl = assistantEl.querySelector(".msg-footer");
 
   el.sendBtn.disabled = true;
   traceBoxEl.classList.remove("hidden");
+  traceToggleEl.classList.add("is-running");
 
   const stepRows = new Map();
   let stepCount = 0;
@@ -769,21 +1227,15 @@ async function sendMessage(query) {
             stepCount += 1;
             const row = document.createElement("div");
             row.className = "trace-step running";
-            row.innerHTML = `
-              <span class="trace-step-left">
-                <span class="trace-icon">●</span>
-                <span>${payload.label}</span>
-              </span>
-              <span class="trace-detail"></span>
-            `;
+            row.innerHTML = `<span class="trace-step-label"></span><span class="trace-detail"></span>`;
+            row.querySelector(".trace-step-label").textContent = payload.label;
             traceStepsEl.appendChild(row);
             stepRows.set(payload.node, row);
-            traceSummaryEl.textContent = payload.label + "...";
+            traceSummaryEl.textContent = payload.label;
           } else {
             const row = stepRows.get(payload.node);
             if (row) {
               row.classList.remove("running");
-              row.querySelector(".trace-icon").textContent = "✓";
               if (payload.detail) {
                 row.querySelector(".trace-detail").textContent = payload.detail;
               }
@@ -802,13 +1254,19 @@ async function sendMessage(query) {
           renderInlineSources(inlineSourcesEl, cites);
           const totalMs = Object.values(payload.timings_ms || {}).reduce((a, b) => a + b, 0);
           const routeLabel = (payload.route || "direct").replace("_", " ");
-          traceSummaryEl.textContent = `Completed ${stepCount} step${stepCount === 1 ? "" : "s"} · ${(totalMs / 1000).toFixed(1)}s`;
-          traceDotEl.style.animation = "none";
-          traceDotEl.style.background = "var(--green)";
+          const secs = (totalMs / 1000).toFixed(1);
+          const metaLine = document.createElement("div");
+          metaLine.className = "trace-meta-line";
+          metaLine.textContent = `Thought for ${secs}s`;
+          traceStepsEl.prepend(metaLine);
+          traceSummaryEl.textContent = `Completed ${stepCount} step${stepCount === 1 ? "" : "s"} · ${secs}s`;
+          traceToggleEl.classList.remove("is-running");
           traceStepsEl.classList.add("hidden");
-          traceChevronEl.textContent = "▸";
+          traceChevronEl.classList.add("is-collapsed");
+          traceToggleEl.setAttribute("aria-expanded", "false");
           footerEl.classList.remove("hidden");
           footerEl.innerHTML = `<span class="msg-route">${routeLabel}</span><span>·</span><span>${(totalMs / 1000).toFixed(1)}s</span>`;
+          attachCopyButton(footerEl, () => fullText);
           refreshThreads();
         } else if (eventName === "error") {
           bodyEl.textContent = `Error: ${payload.detail}`;
@@ -821,8 +1279,11 @@ async function sendMessage(query) {
 }
 
 async function loadThreadHistory(threadId, titleOverride = null) {
-  closeLibrary();
   state.threadId = threadId;
+  state.view = "chat";
+  el.libraryPage.classList.add("hidden");
+  el.chatWorkspace.classList.remove("hidden");
+  el.libraryBtn.classList.remove("active");
   el.threadTitle.textContent = titleOverride || "";
   closeSourcesDrawer();
   el.sourcesToggleBtn.classList.add("hidden");
@@ -833,14 +1294,66 @@ async function loadThreadHistory(threadId, titleOverride = null) {
   el.chatColumn.innerHTML = "";
   if (!data.messages.length) {
     setEmptyState(true);
+    syncHash();
     return;
   }
   setEmptyState(false);
+  if (!el.threadTitle.textContent) {
+    const firstUser = data.messages.find((m) => m.role === "user");
+    if (firstUser) {
+      el.threadTitle.textContent = firstUser.content.slice(0, 48) + (firstUser.content.length > 48 ? "…" : "");
+    }
+  }
+  syncHash();
   for (const m of data.messages) {
     if (m.role === "user") appendMessage("user", m.content);
     else {
       const msgEl = appendMessage("assistant");
+      if (m.trace_steps && m.trace_steps.length) {
+        const traceBoxEl = msgEl.querySelector(".trace-box");
+        const traceSummaryEl = msgEl.querySelector(".trace-summary");
+        const traceStepsEl = msgEl.querySelector(".trace-steps");
+        const traceChevronEl = msgEl.querySelector(".trace-chevron");
+        const traceToggleEl = msgEl.querySelector(".trace-toggle");
+        const secs = m.duration_ms ? (m.duration_ms / 1000).toFixed(1) : null;
+        traceBoxEl.classList.remove("hidden");
+        traceSummaryEl.textContent = `Completed ${m.trace_steps.length} step${m.trace_steps.length === 1 ? "" : "s"}${secs ? ` · ${secs}s` : ""}`;
+        if (secs) {
+          const metaLine = document.createElement("div");
+          metaLine.className = "trace-meta-line";
+          metaLine.textContent = `Thought for ${secs}s`;
+          traceStepsEl.appendChild(metaLine);
+        }
+        for (const s of m.trace_steps) {
+          const row = document.createElement("div");
+          row.className = "trace-step";
+          row.innerHTML = `<span class="trace-step-label"></span><span class="trace-detail"></span>`;
+          row.querySelector(".trace-step-label").textContent = s.label;
+          if (s.detail) row.querySelector(".trace-detail").textContent = s.detail;
+          traceStepsEl.appendChild(row);
+        }
+        traceStepsEl.classList.add("hidden");
+        traceChevronEl.classList.add("is-collapsed");
+        traceToggleEl.setAttribute("aria-expanded", "false");
+      }
       msgEl.querySelector(".msg-body").innerHTML = linkInlineCitations(renderMarkdown(m.content));
+      if (m.citations && m.citations.length) {
+        renderInlineSources(msgEl.querySelector(".inline-sources"), m.citations);
+        renderEvidenceDrawer(m.citations);
+      }
+      const footerEl = msgEl.querySelector(".msg-footer");
+      footerEl.classList.remove("hidden");
+      footerEl.innerHTML = "";
+      attachCopyButton(footerEl, () => m.content);
+      if (m.route) {
+        const meta = document.createElement("span");
+        meta.className = "msg-meta";
+        const routeLabel = m.route.replace("_", " ");
+        const secs = m.duration_ms ? ` · ${(m.duration_ms / 1000).toFixed(1)}s` : "";
+        meta.innerHTML = `<span class="msg-route"></span>${secs}`;
+        meta.querySelector(".msg-route").textContent = routeLabel;
+        footerEl.appendChild(meta);
+      }
     }
   }
 }
@@ -872,7 +1385,10 @@ el.libraryBtn.addEventListener("click", () => {
 
 el.libSidebarOpenBtn.addEventListener("click", toggleSidebar);
 el.libBackToChatBtn.addEventListener("click", closeLibrary);
-el.activeJobPill.addEventListener("click", openLibrary);
+el.activeJobPill.addEventListener("click", openIngestModal);
+el.ingestBgBtn.addEventListener("click", closeIngestModal);
+el.closeIngestModalBtn.addEventListener("click", closeIngestModal);
+el.ingestModal.querySelector(".modal-backdrop").addEventListener("click", closeIngestModal);
 
 if (el.libSearchInput) {
   el.libSearchInput.addEventListener("input", () => {
@@ -1097,6 +1613,7 @@ document.addEventListener("keydown", (e) => {
     }
   }
   if (e.key === "Escape") {
+    closeIngestModal();
     closeChatMenu();
     closeRenameModal();
     closeConfirm(false);
@@ -1107,6 +1624,23 @@ document.addEventListener("keydown", (e) => {
   }
 });
 
-// Init
-refreshDocuments();
-refreshThreads();
+// Init & restore exact view/chat from URL hash on refresh
+async function restoreFromHash() {
+  const hash = window.location.hash || "";
+  if (hash === "#/library") {
+    openLibrary();
+    return;
+  }
+  const chatMatch = hash.match(/^#\/chat\/(.+)$/);
+  if (chatMatch) {
+    const tid = decodeURIComponent(chatMatch[1]);
+    const existing = state.threads.find((t) => t.thread_id === tid);
+    await loadThreadHistory(tid, existing ? existing.title : null);
+    return;
+  }
+  setEmptyState(true);
+}
+
+window.addEventListener("hashchange", restoreFromHash);
+
+Promise.all([refreshDocuments(), refreshThreads()]).then(restoreFromHash);

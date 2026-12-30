@@ -14,6 +14,8 @@ from langchain_core.documents import Document
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 from app.config import get_settings
 from app.models.schemas import IngestEvent, IngestJobResponse
+from app.services.job_store import get_job_store
+from app.services.tabular import get_tabular_store
 from app.services.vectorstore import get_vector_store
 from app.services.vision import describe_image_with_groq, generate_ai_chunk_summary
 
@@ -23,12 +25,62 @@ IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tiff"}
 DOCLING_EXTENSIONS = {".pdf", ".docx", ".pptx", ".xlsx", ".html", ".htm", ".md", ".txt"}
 SUPPORTED_EXTENSIONS = IMAGE_EXTENSIONS | DOCLING_EXTENSIONS | {".csv", ".json"}
 
-# In-memory job tracker for FastAPI BackgroundTasks
+# Ephemeral cache of active jobs + in-process SSE subscribers (SQLite is the source of truth)
 INGEST_JOBS: dict[str, IngestJobResponse] = {}
+_JOB_SUBSCRIBERS: dict[str, set[tuple[asyncio.AbstractEventLoop, asyncio.Queue]]] = {}
 
 
 def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
+
+
+def _notify_subscribers(job: IngestJobResponse) -> None:
+    subs = _JOB_SUBSCRIBERS.get(job.job_id)
+    if not subs:
+        return
+    payload = job.model_dump_json()
+    dead: list[tuple[asyncio.AbstractEventLoop, asyncio.Queue]] = []
+    for loop, q in list(subs):
+        try:
+            loop.call_soon_threadsafe(q.put_nowait, payload)
+        except Exception:
+            dead.append((loop, q))
+    for item in dead:
+        subs.discard(item)
+
+
+def _persist_and_notify(job: IngestJobResponse) -> None:
+    try:
+        get_job_store().save_job(job)
+    except Exception as exc:
+        logger.warning("Failed to persist job %s to SQLite: %s", job.job_id, exc)
+    _notify_subscribers(job)
+
+
+def get_job(job_id: str) -> Optional[IngestJobResponse]:
+    """Return job from memory cache or SQLite store (survives server restarts)."""
+    job = INGEST_JOBS.get(job_id)
+    if job is not None:
+        return job
+    persisted = get_job_store().get_job(job_id)
+    if persisted is not None:
+        INGEST_JOBS[job_id] = persisted
+    return persisted
+
+
+def subscribe_job(job_id: str, loop: asyncio.AbstractEventLoop) -> asyncio.Queue:
+    q: asyncio.Queue = asyncio.Queue()
+    _JOB_SUBSCRIBERS.setdefault(job_id, set()).add((loop, q))
+    return q
+
+
+def unsubscribe_job(job_id: str, loop: asyncio.AbstractEventLoop, q: asyncio.Queue) -> None:
+    subs = _JOB_SUBSCRIBERS.get(job_id)
+    if not subs:
+        return
+    subs.discard((loop, q))
+    if not subs:
+        _JOB_SUBSCRIBERS.pop(job_id, None)
 
 
 def create_job(source: str) -> IngestJobResponse:
@@ -42,20 +94,22 @@ def create_job(source: str) -> IngestJobResponse:
         updated_at=now,
     )
     INGEST_JOBS[job.job_id] = job
+    _persist_and_notify(job)
     return job
 
 
 def _update_job(job_id: str, **kwargs) -> None:
-    job = INGEST_JOBS.get(job_id)
+    job = get_job(job_id)
     if not job:
         return
     for k, v in kwargs.items():
         setattr(job, k, v)
     job.updated_at = _now_iso()
+    _persist_and_notify(job)
 
 
 def _push_event(job_id: str, label: str, detail: str = "", status: str = "running") -> None:
-    job = INGEST_JOBS.get(job_id)
+    job = get_job(job_id)
     if not job:
         return
     ts = datetime.now().strftime("%H:%M:%S")
@@ -68,16 +122,32 @@ def _push_event(job_id: str, label: str, detail: str = "", status: str = "runnin
     if len(job.events) > 40:
         job.events = job.events[-40:]
     job.updated_at = _now_iso()
+    _persist_and_notify(job)
 
 
-def _push_preview(job_id: str, chunk_type: str, text: str, page: Optional[int] = None) -> None:
-    job = INGEST_JOBS.get(job_id)
+def _push_preview(
+    job_id: str,
+    chunk_type: str,
+    text: str,
+    page: Optional[int] = None,
+    image_url: Optional[str] = None,
+    table_image_url: Optional[str] = None,
+) -> None:
+    job = get_job(job_id)
     if not job:
         return
-    snippet = " ".join(text.strip().split())[:110]
-    job.chunk_previews.append({"type": chunk_type, "page": page, "snippet": snippet})
-    if len(job.chunk_previews) > 6:
-        job.chunk_previews = job.chunk_previews[-6:]
+    limit = 600 if chunk_type == "table" else 260
+    snippet = text.strip()[:limit]
+    item = {"type": chunk_type, "page": page, "snippet": snippet}
+    if image_url:
+        item["image_url"] = image_url
+    if table_image_url:
+        item["table_image_url"] = table_image_url
+    job.chunk_previews.append(item)
+    if len(job.chunk_previews) > 40:
+        job.chunk_previews = job.chunk_previews[-40:]
+    job.updated_at = _now_iso()
+    _persist_and_notify(job)
 
 
 def _sha256_bytes(data: bytes) -> str:
@@ -335,6 +405,21 @@ async def process_file_job(
         _update_job(job_id, status="parsing", progress=8, stage=f"Parsing {original_filename}...")
         _push_event(job_id, "Checking file hash & saving original", f"{len(file_bytes) // 1024} KB")
 
+        if ext in (".csv", ".xlsx"):
+            registered = await asyncio.to_thread(
+                get_tabular_store().register_file_tables,
+                doc_id,
+                saved_original,
+                original_filename,
+            )
+            if registered:
+                _push_event(
+                    job_id,
+                    "Registered SQL tables (DuckDB)",
+                    f"{len(registered)} sheet(s) ready for exact SQL analytics",
+                    status="done",
+                )
+
         if ext in IMAGE_EXTENSIONS:
             img_filename = f"{doc_id}_{Path(original_filename).name}"
             saved_img = settings.images_dir / img_filename
@@ -343,7 +428,7 @@ async def process_file_job(
             _push_event(job_id, "Running OCR on image", original_filename)
             caption = await describe_image_with_groq(saved_img, context_hint=original_filename)
             _append_chunk(caption, chunk_type="image", image_url=f"/data/images/{img_filename}")
-            _push_preview(job_id, "image", caption)
+            _push_preview(job_id, "image", caption, image_url=f"/data/images/{img_filename}")
 
         elif ext == ".csv":
             decoded = file_bytes.decode("utf-8", errors="replace")
@@ -461,7 +546,7 @@ async def process_file_job(
                         table_image_url=tbl_img_url,
                         ai_summary=table_summary,
                     )
-                _push_preview(job_id, "table", md_table, page=page_no)
+                _push_preview(job_id, "table", md_table, page=page_no, table_image_url=tbl_img_url)
 
             # 2. Image / Figure chunks via Groq Vision (with RapidOCR fallback)
             if image_tasks:
@@ -490,7 +575,7 @@ async def process_file_job(
                         image_url=img_url,
                         ai_summary=summary,
                     )
-                    _push_preview(job_id, "image", caption, page=page_no)
+                    _push_preview(job_id, "image", caption, page=page_no, image_url=img_url)
 
             # 3. Text chunks
             splitter = _build_text_splitter()
@@ -498,8 +583,8 @@ async def process_file_job(
             _push_event(job_id, "Splitting text sections", f"{len(text_parts)} chunks", status="done")
             for part in text_parts:
                 _append_chunk(part, chunk_type="text")
-            if text_parts:
-                _push_preview(job_id, "text", text_parts[0])
+            for part in text_parts[:6]:
+                _push_preview(job_id, "text", part)
 
         else:
             raise ValueError(f"Unsupported file extension: {ext}")
@@ -547,75 +632,411 @@ async def process_file_job(
             pass
 
 
-async def process_url_job(job_id: str, url: str, replace_existing: bool = False) -> None:
-    """Background task to fetch, parse, chunk, and index a web URL."""
+async def process_url_job(
+    job_id: str,
+    url: str,
+    replace_existing: bool = False,
+    max_pages: int = 0,
+    max_depth: int = 0,
+    max_images: int = 0,
+) -> None:
+    """Dynamic full-site BFS crawler: all discovered pages, HTML tables, all unique images + OCR, live SSE."""
+    from collections import deque
+    from urllib.parse import urlparse
+    from app.services.web_crawler import (
+        SyncBrowserRenderer,
+        USER_AGENT,
+        discover_sitemap_urls,
+        download_web_image,
+        extract_page_content,
+        looks_like_js_shell,
+        normalize_url,
+    )
+
+    # 0 = dynamic (crawl everything discovered up to generous safety ceilings)
+    effective_max_pages = max_pages if max_pages > 0 else 200
+    effective_max_depth = max_depth if max_depth > 0 else 6
+    effective_max_images = max_images if max_images > 0 else 300
+
     store = get_vector_store()
+    settings = get_settings()
     try:
-        url_hash = _sha256_bytes(url.encode("utf-8"))
+        root_url = normalize_url(url) or url.strip()
+        root_host = urlparse(root_url).netloc
+        url_hash = _sha256_bytes(root_url.encode("utf-8"))
+
+        _update_job(job_id, status="parsing", progress=5, stage="Checking website...")
+        _push_event(job_id, "Checking URL hash", root_url, status="running")
+
         existing_doc_id = store.find_doc_by_hash(url_hash)
         if existing_doc_id:
             if not replace_existing:
+                _push_event(job_id, "Already indexed", "Skipped duplicate site", status="done")
                 _update_job(
                     job_id,
                     status="completed",
+                    progress=100,
                     stage="URL already indexed (skipped duplicate)",
                     doc_id=existing_doc_id,
                     duplicate=True,
                 )
                 return
             store.delete_document(existing_doc_id)
-
-        _update_job(job_id, status="parsing", stage=f"Fetching {url}...")
-        async with httpx.AsyncClient(follow_redirects=True, timeout=20.0) as client:
-            resp = await client.get(url, headers={"User-Agent": "Poneglyph-RAG/1.0"})
-            resp.raise_for_status()
-
-        soup = BeautifulSoup(resp.text, "lxml")
-        for tag in soup(["script", "style", "noscript", "nav", "footer", "header"]):
-            tag.decompose()
-        title = soup.title.string.strip() if soup.title and soup.title.string else url
-        text = "\n".join(line.strip() for line in soup.get_text("\n").splitlines() if line.strip())
-
-        if not text:
-            raise ValueError(f"No readable text found at {url}")
+            _push_event(job_id, "Removed previous snapshot", existing_doc_id, status="done")
 
         doc_id = uuid.uuid4().hex[:12]
         created_at = _now_iso()
         splitter = _build_text_splitter()
-        parts = splitter.split_text(text)
 
-        chunks: list[Document] = []
-        chunk_ids: list[str] = []
-        for idx, part in enumerate(parts):
-            cid = f"{doc_id}_{idx}"
-            chunks.append(
-                Document(
-                    page_content=part,
-                    metadata={
-                        "doc_id": doc_id,
-                        "source": title,
-                        "url": url,
-                        "source_type": "web",
-                        "file_hash": url_hash,
-                        "chunk_type": "text",
-                        "chunk_index": idx,
-                        "created_at": created_at,
-                    },
+        pages: list[dict] = []
+        visited: set[str] = set()
+        queue: deque[tuple[str, int]] = deque([(root_url, 0)])
+        seen_table_hashes: set[str] = set()
+        candidate_images: list[dict] = []
+        seen_image_urls: set[str] = set()
+
+        async with httpx.AsyncClient(
+            follow_redirects=True,
+            timeout=12.0,
+            headers={"User-Agent": USER_AGENT},
+        ) as client:
+            # Sitemap discovery boost
+            _push_event(job_id, "Checking sitemap.xml", root_host, status="running")
+            sitemap_urls = await discover_sitemap_urls(client, root_url, root_host, limit=effective_max_pages)
+            if sitemap_urls:
+                for su in sitemap_urls:
+                    if su != root_url and su not in {u for u, _ in queue}:
+                        queue.append((su, 1))
+                _push_event(job_id, "Sitemap discovered", f"{len(sitemap_urls)} URL(s)", status="done")
+            else:
+                _push_event(job_id, "Crawling internal links", "dynamic full-site discovery", status="done")
+
+            browser_renderer: Optional[SyncBrowserRenderer] = None
+            use_browser = False
+            try:
+                # Dynamic BFS same-site crawl across ALL discovered pages
+                while queue and len(pages) < effective_max_pages:
+                    cur_url, depth = queue.popleft()
+                    if cur_url in visited:
+                        continue
+                    visited.add(cur_url)
+
+                    total_est = max(len(pages) + 1, min(effective_max_pages, len(visited) + len(queue)))
+                    pct = 10 + int((len(pages) / max(1, total_est)) * 38)
+                    _update_job(job_id, status="parsing", progress=min(48, pct), stage=f"Crawling page {len(pages) + 1} of ~{total_est}...")
+                    _push_event(job_id, f"Fetching page {len(pages) + 1}", cur_url, status="running")
+
+                    parsed = None
+                    final_page_url = cur_url
+                    if use_browser:
+                        # Sticky browser mode: reuse single Chromium session for all remaining pages
+                        if browser_renderer is None:
+                            browser_renderer = SyncBrowserRenderer()
+                        rendered_html = await asyncio.to_thread(browser_renderer.render, cur_url)
+                        if rendered_html:
+                            parsed = extract_page_content(rendered_html, cur_url, root_host)
+                    else:
+                        try:
+                            resp = await client.get(cur_url)
+                            if resp.status_code != 200:
+                                continue
+                            ctype = resp.headers.get("content-type", "").lower()
+                            if "text/html" not in ctype and "application/xhtml" not in ctype:
+                                continue
+                            final_page_url = str(resp.url)
+                            parsed = extract_page_content(resp.text, final_page_url, root_host)
+                            # Hybrid fallback: switch to reusable Playwright Chromium on JS/SPA sites
+                            if looks_like_js_shell(resp.text, parsed["text"]):
+                                _push_event(job_id, "Detected dynamic JS site", "Enabling Playwright Chromium", status="running")
+                                browser_renderer = SyncBrowserRenderer()
+                                rendered_html = await asyncio.to_thread(browser_renderer.render, final_page_url)
+                                if rendered_html:
+                                    rendered_parsed = extract_page_content(rendered_html, final_page_url, root_host)
+                                    if (
+                                        len(rendered_parsed["text"]) > len(parsed["text"])
+                                        or len(rendered_parsed["tables"]) > len(parsed["tables"])
+                                        or len(rendered_parsed["images"]) > len(parsed["images"])
+                                    ):
+                                        parsed = rendered_parsed
+                                        use_browser = True
+                                        _push_event(job_id, "JS rendering complete", f"{len(parsed['text'])} chars · {len(parsed['images'])} img", status="done")
+                        except Exception as exc:
+                            logger.warning("Skipping %s: %s", cur_url, exc)
+                            continue
+
+                    if parsed is None:
+                        continue
+
+                    pages.append(parsed)
+                    _push_event(
+                        job_id,
+                        f"Parsed: {parsed['title'][:42]}",
+                        f"{len(parsed['tables'])} tbl · {len(parsed['images'])} img",
+                        status="done",
+                    )
+
+                    # Collect ALL unique images across ALL crawled pages
+                    for img in parsed["images"]:
+                        if img["url"] not in seen_image_urls and len(candidate_images) < effective_max_images:
+                            seen_image_urls.add(img["url"])
+                            candidate_images.append({**img, "page_url": parsed["url"], "page_title": parsed["title"]})
+
+                    # Enqueue discovered internal links dynamically
+                    if depth < effective_max_depth:
+                        for link in parsed["links"]:
+                            if link not in visited and len(visited) + len(queue) < effective_max_pages * 3:
+                                queue.append((link, depth + 1))
+
+                    await asyncio.sleep(0.08)
+
+                # If this is a button-navigated SPA with zero discovered <a href> links (e.g. React dashboard),
+                # safely click through visible nav/sidebar/tab buttons to capture every view!
+                if use_browser and browser_renderer is not None and len(pages) == 1 and not sitemap_urls:
+                    _push_event(job_id, "Exploring SPA tabs/views", root_url, status="running")
+                    spa_views = await asyncio.to_thread(browser_renderer.render_spa_views, root_url, 18000, 15)
+                    for v_label, v_html in spa_views:
+                        v_parsed = extract_page_content(v_html, f"{root_url}#{v_label.lower().replace(' ', '-')}", root_host)
+                        v_parsed["title"] = f"{pages[0]['title']} — {v_label}"
+                        pages.append(v_parsed)
+                        _push_event(
+                            job_id,
+                            f"View: {v_label}",
+                            f"{len(v_parsed['tables'])} tbl · {len(v_parsed['images'])} img",
+                            status="done",
+                        )
+                        for img in v_parsed["images"]:
+                            if img["url"] not in seen_image_urls and len(candidate_images) < effective_max_images:
+                                seen_image_urls.add(img["url"])
+                                candidate_images.append({**img, "page_url": v_parsed["url"], "page_title": v_parsed["title"]})
+            finally:
+                if browser_renderer is not None:
+                    await asyncio.to_thread(browser_renderer.close)
+
+            if not pages:
+                raise ValueError(f"No readable HTML pages found at {root_url}")
+
+            site_title = pages[0]["title"] or root_host
+            chunks: list[Document] = []
+            chunk_ids: list[str] = []
+            text_count = 0
+            table_count = 0
+            image_count = 0
+            global_table_idx = 0
+
+            # 1) Chunk page text + HTML tables
+            _update_job(job_id, status="parsing", progress=48, stage=f"Extracting text & tables from {len(pages)} page(s)...")
+            for p_idx, page in enumerate(pages, start=1):
+                page_url = page["url"]
+                page_title = page["title"]
+
+                # Tables first (dedup repeated layout/footer tables across pages)
+                for tbl in page["tables"]:
+                    thash = _sha256_bytes(tbl["markdown"].encode("utf-8"))
+                    if thash in seen_table_hashes:
+                        continue
+                    seen_table_hashes.add(thash)
+                    global_table_idx += 1
+
+                    _update_job(job_id, tables_found=global_table_idx)
+                    label = tbl["caption"] or f"Table {global_table_idx}"
+                    sub_tables = _split_markdown_table(tbl["markdown"], max_chars=1600)
+                    _push_event(
+                        job_id,
+                        f"Processing {label}",
+                        f"page {p_idx} · {len(sub_tables)} chunk(s)",
+                        status="done",
+                    )
+
+                    summary = ""
+                    if settings.ai_chunk_summaries:
+                        try:
+                            summary = await generate_ai_chunk_summary(tbl["markdown"][:2000], chunk_type="table")
+                        except Exception:
+                            summary = ""
+
+                    for part in sub_tables:
+                        cid = f"{doc_id}_{len(chunks)}"
+                        header_prefix = f"[{label} from {page_title} ({page_url})]"
+                        if summary:
+                            content = f"{header_prefix}\nSummary: {summary}\n\n{part}"
+                        else:
+                            content = f"{header_prefix}\n\n{part}"
+                        chunks.append(
+                            Document(
+                                page_content=content,
+                                metadata={
+                                    "doc_id": doc_id,
+                                    "source": site_title,
+                                    "url": page_url,
+                                    "root_url": root_url,
+                                    "source_type": "web",
+                                    "file_hash": url_hash,
+                                    "chunk_type": "table",
+                                    "chunk_id": cid,
+                                    "chunk_index": len(chunks),
+                                    "page": p_idx,
+                                    "created_at": created_at,
+                                },
+                            )
+                        )
+                        chunk_ids.append(cid)
+                        table_count += 1
+                    _push_preview(job_id, "table", f"{label}: {tbl['markdown'][:500]}", page=p_idx)
+
+                # Main text
+                if page["text"]:
+                    parts = splitter.split_text(page["text"])
+                    for part in parts:
+                        cid = f"{doc_id}_{len(chunks)}"
+                        content = f"[Page: {page_title} ({page_url})]\n{part}"
+                        chunks.append(
+                            Document(
+                                page_content=content,
+                                metadata={
+                                    "doc_id": doc_id,
+                                    "source": site_title,
+                                    "url": page_url,
+                                    "root_url": root_url,
+                                    "source_type": "web",
+                                    "file_hash": url_hash,
+                                    "chunk_type": "text",
+                                    "chunk_id": cid,
+                                    "chunk_index": len(chunks),
+                                    "page": p_idx,
+                                    "created_at": created_at,
+                                },
+                            )
+                        )
+                        chunk_ids.append(cid)
+                        text_count += 1
+                    if parts:
+                        _push_preview(job_id, "text", parts[0], page=p_idx)
+
+            # 2) Download & OCR/caption ALL unique web images across all crawled pages
+            if candidate_images:
+                seen_img_hashes: set[str] = set()
+                total_candidates = len(candidate_images)
+                _update_job(
+                    job_id,
+                    status="captioning",
+                    progress=58,
+                    stage=f"Analyzing {total_candidates} unique image(s) across {len(pages)} page(s)...",
                 )
-            )
-            chunk_ids.append(cid)
+                for c_idx, img_meta in enumerate(candidate_images, start=1):
+                    if image_count >= effective_max_images:
+                        break
+                    img_idx = image_count + 1
+                    img_filename = f"{doc_id}_web_{img_idx}.png"
+                    dest = settings.images_dir / img_filename
+                    saved = await download_web_image(client, img_meta["url"], dest)
+                    if saved is None:
+                        continue
 
-        _update_job(job_id, status="indexing", stage=f"Indexing {len(chunks)} web chunks...")
+                    # Deduplicate identical image bytes shared across pages (e.g. banners/logos)
+                    try:
+                        img_hash = _sha256_bytes(saved.read_bytes())
+                        if img_hash in seen_img_hashes:
+                            saved.unlink(missing_ok=True)
+                            continue
+                        seen_img_hashes.add(img_hash)
+                    except OSError:
+                        pass
+
+                    pct = 58 + int((c_idx / max(1, total_candidates)) * 28)
+                    _update_job(
+                        job_id,
+                        images_found=img_idx,
+                        progress=min(86, pct),
+                        stage=f"OCR & captioning image {img_idx} ({c_idx}/{total_candidates})...",
+                    )
+                    _push_event(
+                        job_id,
+                        f"OCR & captioning Image {img_idx}",
+                        img_meta["alt"][:40] or img_meta["page_title"][:40],
+                        status="running",
+                    )
+
+                    try:
+                        ocr_text = await describe_image_with_groq(saved)
+                    except Exception as exc:
+                        logger.warning("Image OCR skipped for %s: %s", img_meta["url"], exc)
+                        ocr_text = img_meta["alt"] or img_meta["caption"] or ""
+
+                    if not ocr_text.strip() and not img_meta["alt"] and not img_meta["caption"]:
+                        saved.unlink(missing_ok=True)
+                        continue
+
+                    image_url_rel = f"/data/images/{img_filename}"
+                    cid = f"{doc_id}_{len(chunks)}"
+                    label_parts = [f"[Image {img_idx} from {img_meta['page_title']} ({img_meta['page_url']})]"]
+                    if img_meta["alt"]:
+                        label_parts.append(f"Alt: {img_meta['alt']}")
+                    if img_meta["caption"]:
+                        label_parts.append(f"Caption: {img_meta['caption']}")
+                    if ocr_text.strip():
+                        label_parts.append(f"\n{ocr_text.strip()}")
+                    content = "\n".join(label_parts)
+
+                    chunks.append(
+                        Document(
+                            page_content=content,
+                            metadata={
+                                "doc_id": doc_id,
+                                "source": site_title,
+                                "url": img_meta["page_url"],
+                                "root_url": root_url,
+                                "image_url": image_url_rel,
+                                "source_type": "web",
+                                "file_hash": url_hash,
+                                "chunk_type": "image",
+                                "chunk_id": cid,
+                                "chunk_index": len(chunks),
+                                "created_at": created_at,
+                            },
+                        )
+                    )
+                    chunk_ids.append(cid)
+                    image_count += 1
+                    _push_preview(job_id, "image", content, image_url=image_url_rel)
+
+        if not chunks:
+            raise ValueError(f"No indexable content extracted from {root_url}")
+
+        # 3) Embed & index into ChromaDB + bm25s
+        _update_job(
+            job_id,
+            status="indexing",
+            progress=88,
+            stage=f"Embedding & indexing {len(chunks)} chunks...",
+        )
+        _push_event(
+            job_id,
+            "Embedding & indexing vectors",
+            f"ChromaDB + bm25s ({len(chunks)} chunks from {len(pages)} page(s))",
+            status="running",
+        )
         store.add_documents(chunks, ids=chunk_ids)
 
+        _push_event(
+            job_id,
+            "Ready to query",
+            f"{len(pages)} page(s) · {global_table_idx} tables · {image_count} images · {text_count} text",
+            status="done",
+        )
         _update_job(
             job_id,
             status="completed",
+            progress=100,
             stage="Completed",
             doc_id=doc_id,
             chunks_added=len(chunks),
-            text_chunks=len(chunks),
+            text_chunks=text_count,
+            table_chunks=table_count,
+            image_chunks=image_count,
+            tables_found=global_table_idx,
+            images_found=image_count,
         )
     except Exception as exc:
-        logger.exception("URL ingestion failed for %s", url)
+        logger.exception("URL crawl failed for %s", url)
+        _push_event(job_id, "Failed", str(exc)[:120], status="error")
         _update_job(job_id, status="failed", stage="Failed", error=str(exc))

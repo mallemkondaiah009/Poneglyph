@@ -9,6 +9,7 @@ from app.graph.nodes import (
     retrieve_node,
     rewrite_query_node,
     router_node,
+    sql_query_node,
     web_search_node,
 )
 from app.graph.state import AgentState
@@ -16,11 +17,19 @@ from app.graph.state import AgentState
 
 def _route_after_router(state: AgentState) -> str:
     route = state.get("route", "direct")
+    if route == "sql_query":
+        return "sql_query"
     if route == "vectorstore":
         return "retrieve"
     if route == "web_search":
         return "web_search"
     return "generate"
+
+
+def _route_after_sql(state: AgentState) -> str:
+    if state.get("has_relevant_docs"):
+        return "generate"
+    return "retrieve"
 
 
 def _route_after_grade(state: AgentState) -> str:
@@ -53,10 +62,24 @@ class GraphManager:
             )
             """
         )
+        await self._conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS message_traces (
+                thread_id TEXT NOT NULL,
+                msg_index INTEGER NOT NULL,
+                steps_json TEXT NOT NULL,
+                duration_ms REAL NOT NULL DEFAULT 0,
+                route TEXT,
+                citations_json TEXT,
+                PRIMARY KEY (thread_id, msg_index)
+            )
+            """
+        )
         await self._conn.commit()
 
         builder = StateGraph(AgentState)
         builder.add_node("router", router_node)
+        builder.add_node("sql_query", sql_query_node)
         builder.add_node("retrieve", retrieve_node)
         builder.add_node("grade_documents", grade_documents_node)
         builder.add_node("rewrite_query", rewrite_query_node)
@@ -68,9 +91,18 @@ class GraphManager:
             "router",
             _route_after_router,
             {
+                "sql_query": "sql_query",
                 "retrieve": "retrieve",
                 "web_search": "web_search",
                 "generate": "generate",
+            },
+        )
+        builder.add_conditional_edges(
+            "sql_query",
+            _route_after_sql,
+            {
+                "generate": "generate",
+                "retrieve": "retrieve",
             },
         )
         builder.add_edge("retrieve", "grade_documents")
@@ -174,6 +206,76 @@ class GraphManager:
         await self._conn.commit()
         return {"thread_id": thread_id, "title": new_title, "pinned": bool(new_pinned)}
 
+    async def save_message_trace(
+        self,
+        thread_id: str,
+        msg_index: int,
+        steps: list[dict],
+        duration_ms: float,
+        route: str,
+        citations: list[dict],
+    ) -> None:
+        """Persist reasoning trace steps and citations for an assistant message."""
+        if self._conn is None:
+            return
+        import json
+
+        await self._conn.execute(
+            """
+            INSERT INTO message_traces (thread_id, msg_index, steps_json, duration_ms, route, citations_json)
+            VALUES (?, ?, ?, ?, ?, ?)
+            ON CONFLICT(thread_id, msg_index) DO UPDATE SET
+                steps_json = excluded.steps_json,
+                duration_ms = excluded.duration_ms,
+                route = excluded.route,
+                citations_json = excluded.citations_json
+            """,
+            (
+                thread_id,
+                msg_index,
+                json.dumps(steps),
+                float(duration_ms),
+                route,
+                json.dumps(citations),
+            ),
+        )
+        await self._conn.commit()
+
+    async def get_thread_traces(self, thread_id: str) -> dict[int, dict]:
+        """Load persisted trace metadata indexed by 0-based assistant message index."""
+        if self._conn is None:
+            return {}
+        import json
+
+        cur = await self._conn.execute(
+            """
+            SELECT msg_index, steps_json, duration_ms, route, citations_json
+            FROM message_traces
+            WHERE thread_id = ?
+            ORDER BY msg_index ASC
+            """,
+            (thread_id,),
+        )
+        rows = await cur.fetchall()
+        await cur.close()
+        result: dict[int, dict] = {}
+        for msg_index, steps_json, duration_ms, route, citations_json in rows:
+            try:
+                steps = json.loads(steps_json) if steps_json else []
+            except Exception:
+                steps = []
+            try:
+                citations = json.loads(citations_json) if citations_json else []
+            except Exception:
+                citations = []
+            result[int(msg_index)] = {
+                "trace_steps": steps,
+                "duration_ms": float(duration_ms or 0),
+                "route": route or "",
+                "citations": citations,
+            }
+        return result
+
     async def delete_thread(self, thread_id: str) -> bool:
         """Delete a persisted thread from SQLite checkpoints and metadata."""
         if self._conn is None:
@@ -184,6 +286,7 @@ class GraphManager:
         for sql in (
             "DELETE FROM writes WHERE thread_id = ?",
             "DELETE FROM thread_meta WHERE thread_id = ?",
+            "DELETE FROM message_traces WHERE thread_id = ?",
         ):
             try:
                 await self._conn.execute(sql, (thread_id,))

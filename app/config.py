@@ -67,6 +67,10 @@ class Settings(BaseSettings):
     def checkpoints_db(self) -> Path:
         return self.data_dir / "checkpoints.db"
 
+    @property
+    def jobs_db(self) -> Path:
+        return self.data_dir / "jobs.db"
+
     def ensure_dirs(self) -> None:
         for path in (
             self.data_dir,

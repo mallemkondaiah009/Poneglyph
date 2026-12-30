@@ -12,9 +12,11 @@ from app.graph.prompts import (
     GENERATOR_SYSTEM_PROMPT,
     REWRITER_SYSTEM_PROMPT,
     ROUTER_SYSTEM_PROMPT,
+    SQL_SYSTEM_PROMPT,
 )
 from app.graph.state import AgentState
 from app.services.reranker import rerank_documents
+from app.services.tabular import get_tabular_store
 from app.services.vectorstore import get_vector_store
 from app.services.vision import strip_think_tags
 
@@ -22,9 +24,13 @@ logger = logging.getLogger(__name__)
 
 
 class RouteDecision(BaseModel):
-    route: Literal["vectorstore", "web_search", "direct"] = Field(
+    route: Literal["vectorstore", "sql_query", "web_search", "direct"] = Field(
         description="The chosen execution route for the query."
     )
+
+
+class SqlQueryDecision(BaseModel):
+    sql: str = Field(description="A single read-only DuckDB SQL query (SELECT or WITH).")
 
 
 class BatchGradeDecision(BaseModel):
@@ -51,7 +57,7 @@ def _chat_llm() -> ChatGroq:
     return ChatGroq(
         model=settings.groq_chat_model,
         api_key=settings.groq_api_key,
-        temperature=0.2,
+        temperature=0.0,
         max_retries=1,
     )
 
@@ -112,28 +118,36 @@ def _build_citations(docs: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
 
 async def router_node(state: AgentState) -> dict[str, Any]:
-    """Classify the user query into vectorstore, web_search, or direct."""
+    """Classify the user query into vectorstore, sql_query, web_search, or direct."""
     t0 = time.perf_counter()
     query = state["query"]
     doc_ids = state.get("doc_ids")
     store = get_vector_store()
     has_docs = len(store.list_documents()) > 0
-
-    if doc_ids:
-        return {
-            "route": "vectorstore",
-            "timings_ms": _record_timing(state, "router", t0),
-        }
+    tables = get_tabular_store().list_tables(doc_ids)
+    has_tables = len(tables) > 0
+    table_list = ", ".join(
+        f'"{t["table_name"]}" ({t["source"]} / {t["sheet_name"]}, {t["row_count"]} rows)'
+        for t in tables[:10]
+    ) or "None"
 
     try:
         structured_llm = _fast_llm().with_structured_output(RouteDecision)
-        prompt = ROUTER_SYSTEM_PROMPT.format(has_docs=has_docs)
+        prompt = ROUTER_SYSTEM_PROMPT.format(
+            has_docs=has_docs,
+            has_tables=has_tables,
+            table_list=table_list,
+        )
         decision: RouteDecision = await structured_llm.ainvoke(
             [SystemMessage(content=prompt), HumanMessage(content=query)]
         )
         route = decision.route
+        if route == "sql_query" and not has_tables:
+            route = "vectorstore" if has_docs else "direct"
         if route == "vectorstore" and not has_docs:
             route = "web_search"
+        if doc_ids and route in ("web_search", "direct"):
+            route = "vectorstore"
     except Exception as exc:
         logger.warning("Router failed, defaulting route: %s", exc)
         route = "vectorstore" if has_docs else "direct"
@@ -142,6 +156,64 @@ async def router_node(state: AgentState) -> dict[str, Any]:
         "route": route,
         "timings_ms": _record_timing(state, "router", t0),
     }
+
+
+async def sql_query_node(state: AgentState) -> dict[str, Any]:
+    """Generate and execute a read-only DuckDB SQL query over indexed Excel/CSV sheets."""
+    t0 = time.perf_counter()
+    tabular = get_tabular_store()
+    doc_ids = state.get("doc_ids")
+    schema = await asyncio.to_thread(tabular.get_schema_summary, doc_ids)
+
+    if not schema:
+        return {
+            "route": "vectorstore",
+            "has_relevant_docs": False,
+            "retrieved_docs": [],
+            "citations": [],
+            "timings_ms": _record_timing(state, "sql_query", t0),
+        }
+
+    try:
+        planner = _fast_llm().with_structured_output(SqlQueryDecision)
+        decision: SqlQueryDecision = await planner.ainvoke(
+            [
+                SystemMessage(content=SQL_SYSTEM_PROMPT),
+                HumanMessage(content=f"Schemas:\n{schema}\n\nQuestion: {state['original_query']}"),
+            ]
+        )
+        res = await asyncio.to_thread(tabular.run_sql_query, decision.sql)
+        content = (
+            f"SQL executed on spreadsheet data:\n```sql\n{res['sql']}\n```\n\n"
+            f"Result ({res['row_count']} row(s)):\n{res['markdown']}"
+        )
+        docs_payload = [
+            {
+                "content": content,
+                "metadata": {
+                    "source": "DuckDB SQL Query",
+                    "source_type": "document",
+                    "chunk_type": "table",
+                },
+                "score": 1.0,
+            }
+        ]
+        return {
+            "route": "sql_query",
+            "has_relevant_docs": True,
+            "retrieved_docs": docs_payload,
+            "citations": _build_citations(docs_payload),
+            "timings_ms": _record_timing(state, "sql_query", t0),
+        }
+    except Exception as exc:
+        logger.warning("SQL query node failed, falling back to vectorstore: %s", exc)
+        return {
+            "route": "vectorstore",
+            "has_relevant_docs": False,
+            "retrieved_docs": [],
+            "citations": [],
+            "timings_ms": _record_timing(state, "sql_query", t0),
+        }
 
 
 async def retrieve_node(state: AgentState) -> dict[str, Any]:

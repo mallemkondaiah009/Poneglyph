@@ -31,6 +31,24 @@ async def lifespan(app: FastAPI):
     logger.info("Initializing HybridVectorStore (ChromaDB + bm25s weighted RRF)...")
     get_vector_store()
 
+    try:
+        from app.services.tabular import get_tabular_store
+
+        added = get_tabular_store().sync_existing_files()
+        if added:
+            logger.info("Synced %d existing spreadsheet sheet(s) into DuckDB.", added)
+    except Exception as exc:
+        logger.warning("DuckDB sync skipped: %s", exc)
+
+    try:
+        from app.services.job_store import get_job_store
+
+        interrupted = get_job_store().mark_interrupted_jobs_failed()
+        if interrupted:
+            logger.info("Marked %d interrupted ingestion job(s) as failed.", interrupted)
+    except Exception as exc:
+        logger.warning("Job store startup check skipped: %s", exc)
+
     logger.info("Starting LangGraph workflow with AsyncSqliteSaver...")
     await graph_manager.startup()
 

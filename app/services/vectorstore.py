@@ -2,6 +2,7 @@ import json
 import logging
 import re
 import shutil
+import sqlite3
 import threading
 from pathlib import Path
 from typing import Any, Optional
@@ -32,6 +33,26 @@ class HybridVectorStore:
         )
         self._lock = threading.Lock()
         self._bm25_dir: Path = settings.bm25_dir
+        self._docs_db_path: Path = settings.data_dir / "documents.db"
+        self._docs_conn = sqlite3.connect(str(self._docs_db_path), check_same_thread=False)
+        self._docs_conn.execute("PRAGMA journal_mode=WAL;")
+        self._docs_conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS documents_summary (
+                doc_id TEXT PRIMARY KEY,
+                source TEXT NOT NULL,
+                source_type TEXT NOT NULL,
+                file_hash TEXT NOT NULL DEFAULT '',
+                chunk_count INTEGER NOT NULL DEFAULT 0,
+                text_chunks INTEGER NOT NULL DEFAULT 0,
+                table_chunks INTEGER NOT NULL DEFAULT 0,
+                image_chunks INTEGER NOT NULL DEFAULT 0,
+                preview_url TEXT,
+                created_at TEXT NOT NULL DEFAULT ''
+            )
+            """
+        )
+        self._docs_conn.commit()
         self._bm25_retriever: Optional[bm25s.BM25] = None
         self._bm25_docs: list[Document] = []
         if not self._load_bm25_from_disk():
@@ -129,30 +150,10 @@ class HybridVectorStore:
                 self._bm25_retriever = None
 
             self._save_bm25_to_disk(self._bm25_retriever, self._bm25_docs)
+            self._sync_documents_summary_from_metadatas(metadatas)
 
-    def add_documents(self, docs: list[Document], ids: Optional[list[str]] = None) -> int:
-        """Add Document chunks to ChromaDB and refresh the bm25s index."""
-        if not docs:
-            return 0
-        self._chroma.add_documents(documents=docs, ids=ids)
-        self.rebuild_bm25()
-        return len(docs)
-
-    def find_doc_by_hash(self, file_hash: str) -> Optional[str]:
-        """Return an existing doc_id if a document with the given SHA-256 hash exists."""
-        if not file_hash:
-            return None
-        raw = self._chroma.get(where={"file_hash": file_hash}, limit=1, include=["metadatas"])
-        metadatas = raw.get("metadatas") or []
-        if metadatas:
-            return metadatas[0].get("doc_id")
-        return None
-
-    def list_documents(self) -> list[DocumentInfo]:
-        """Aggregate chunk statistics per indexed document."""
-        raw = self._chroma.get(include=["metadatas"])
-        metadatas = raw.get("metadatas") or []
-
+    def _sync_documents_summary_from_metadatas(self, metadatas: list[Any]) -> None:
+        """Rebuild the lightweight SQLite documents_summary table for O(1) Library loads."""
         grouped: dict[str, dict[str, Any]] = {}
         table_sets: dict[str, set[str]] = {}
         image_sets: dict[str, set[str]] = {}
@@ -205,9 +206,94 @@ class HybridVectorStore:
             entry["table_chunks"] = len(table_sets.get(doc_id, set())) + table_fallback_counts.get(doc_id, 0)
             entry["image_chunks"] = len(image_sets.get(doc_id, set())) + image_fallback_counts.get(doc_id, 0)
 
-        docs = [DocumentInfo(**item) for item in grouped.values()]
-        docs.sort(key=lambda d: d.created_at, reverse=True)
-        return docs
+        self._docs_conn.execute("DELETE FROM documents_summary")
+        if grouped:
+            self._docs_conn.executemany(
+                """
+                INSERT INTO documents_summary (
+                    doc_id, source, source_type, file_hash, chunk_count,
+                    text_chunks, table_chunks, image_chunks, preview_url, created_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                [
+                    (
+                        item["doc_id"],
+                        item["source"],
+                        item["source_type"],
+                        item["file_hash"],
+                        item["chunk_count"],
+                        item["text_chunks"],
+                        item["table_chunks"],
+                        item["image_chunks"],
+                        item["preview_url"],
+                        item["created_at"],
+                    )
+                    for item in grouped.values()
+                ],
+            )
+        self._docs_conn.commit()
+
+    def add_documents(self, docs: list[Document], ids: Optional[list[str]] = None) -> int:
+        """Add Document chunks to ChromaDB and refresh the bm25s index."""
+        if not docs:
+            return 0
+        self._chroma.add_documents(documents=docs, ids=ids)
+        self.rebuild_bm25()
+        return len(docs)
+
+    def find_doc_by_hash(self, file_hash: str) -> Optional[str]:
+        """Return an existing doc_id if a document with the given SHA-256 hash exists."""
+        if not file_hash:
+            return None
+        raw = self._chroma.get(where={"file_hash": file_hash}, limit=1, include=["metadatas"])
+        metadatas = raw.get("metadatas") or []
+        if metadatas:
+            return metadatas[0].get("doc_id")
+        return None
+
+    def list_documents(self) -> list[DocumentInfo]:
+        """Return indexed documents directly from SQLite summary table (sub-millisecond)."""
+        with self._lock:
+            cur = self._docs_conn.execute(
+                """
+                SELECT doc_id, source, source_type, file_hash, chunk_count,
+                       text_chunks, table_chunks, image_chunks, preview_url, created_at
+                FROM documents_summary
+                ORDER BY created_at DESC
+                """
+            )
+            rows = cur.fetchall()
+
+        if not rows and self._chroma_count() > 0:
+            raw = self._chroma.get(include=["metadatas"])
+            with self._lock:
+                self._sync_documents_summary_from_metadatas(raw.get("metadatas") or [])
+                cur = self._docs_conn.execute(
+                    """
+                    SELECT doc_id, source, source_type, file_hash, chunk_count,
+                           text_chunks, table_chunks, image_chunks, preview_url, created_at
+                    FROM documents_summary
+                    ORDER BY created_at DESC
+                    """
+                )
+                rows = cur.fetchall()
+
+        return [
+            DocumentInfo(
+                doc_id=r[0],
+                source=r[1],
+                source_type=r[2],
+                file_hash=r[3],
+                chunk_count=r[4],
+                text_chunks=r[5],
+                table_chunks=r[6],
+                image_chunks=r[7],
+                preview_url=r[8],
+                created_at=r[9],
+            )
+            for r in rows
+        ]
 
     def delete_document(self, doc_id: str) -> int:
         """Delete all chunks for a doc_id from ChromaDB, remove saved images, and rebuild bm25s."""

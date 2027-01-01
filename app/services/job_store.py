@@ -120,6 +120,26 @@ class SQLiteJobStore:
             self._conn.commit()
             return count
 
+    def prune_old_jobs(self, keep: int = 100) -> int:
+        """Delete oldest completed/failed jobs beyond `keep` rows to keep jobs.db compact."""
+        with self._lock:
+            cur = self._conn.execute(
+                """
+                DELETE FROM ingestion_jobs
+                WHERE status IN ('completed', 'failed')
+                  AND job_id NOT IN (
+                      SELECT job_id FROM ingestion_jobs
+                      ORDER BY created_at DESC
+                      LIMIT ?
+                  )
+                """,
+                (int(keep),),
+            )
+            deleted = cur.rowcount or 0
+            if deleted:
+                self._conn.commit()
+            return deleted
+
 
 @lru_cache
 def get_job_store() -> SQLiteJobStore:

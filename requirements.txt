@@ -25,6 +25,7 @@ bm25s>=0.2.6
 flashrank>=0.2.9
 
 # Multimodal & Table-Aware Ingestion
+google-genai>=3.0.0
 docling>=2.15.0
 pikepdf>=9.0.0
 beautifulsoup4>=4.12.3

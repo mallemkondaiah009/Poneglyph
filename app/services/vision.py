@@ -69,6 +69,7 @@ def _encode_image_b64(image_path: Path, max_dim: int = 1800) -> str:
 
 
 _groq_vision_unavailable = False
+_gemini_vision_unavailable = False
 
 
 def _groq_key_configured() -> bool:
@@ -76,10 +77,58 @@ def _groq_key_configured() -> bool:
     return bool(settings.groq_api_key and settings.groq_api_key != "your_groq_api_key_here")
 
 
-async def describe_image_with_groq(image_path: Path, context_hint: str = "") -> str:
-    """Run Groq Vision OCR, falling back to local RapidOCR if Vision model is unavailable."""
-    global _groq_vision_unavailable
+def _gemini_key_configured() -> bool:
     settings = get_settings()
+    return bool(settings.gemini_api_key and settings.gemini_api_key.strip())
+
+
+@lru_cache
+def _get_gemini_client():
+    from google import genai
+
+    settings = get_settings()
+    return genai.Client(api_key=settings.gemini_api_key)
+
+
+def _describe_image_with_gemini_sync(image_path: Path, context_hint: str = "") -> str:
+    settings = get_settings()
+    client = _get_gemini_client()
+    image_b64 = _encode_image_b64(image_path)
+    prompt = VISION_OCR_PROMPT
+    if context_hint:
+        prompt += f"\nDocument context: {context_hint}"
+    interaction = client.interactions.create(
+        model=settings.gemini_model,
+        input=[
+            {"type": "text", "text": prompt},
+            {
+                "type": "image",
+                "data": image_b64,
+                "mime_type": "image/png",
+            },
+        ],
+    )
+    return (interaction.output_text or "").strip()
+
+
+async def describe_image_with_groq(image_path: Path, context_hint: str = "") -> str:
+    """Run Vision OCR using Gemini first (if configured), then Groq Vision, then local RapidOCR."""
+    global _groq_vision_unavailable, _gemini_vision_unavailable
+    settings = get_settings()
+
+    if _gemini_key_configured() and not _gemini_vision_unavailable:
+        try:
+            text = await asyncio.to_thread(_describe_image_with_gemini_sync, image_path, context_hint)
+            if text:
+                return strip_think_tags(text)
+        except Exception as exc:
+            err_msg = str(exc)
+            if "401" in err_msg or "403" in err_msg or "API_KEY_INVALID" in err_msg:
+                _gemini_vision_unavailable = True
+                logger.warning("Gemini API key rejected for vision; falling back for session.")
+            else:
+                logger.warning("Gemini Vision failed for %s (%s); falling back.", image_path.name, err_msg[:140])
+
     if _groq_key_configured() and not _groq_vision_unavailable:
         try:
             b64 = _encode_image_b64(image_path)

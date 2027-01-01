@@ -62,6 +62,35 @@ def _chat_llm() -> ChatGroq:
     )
 
 
+@lru_cache
+def _gemini_client():
+    settings = get_settings()
+    if not settings.gemini_api_key or not settings.gemini_api_key.strip():
+        return None
+    from google import genai
+
+    return genai.Client(api_key=settings.gemini_api_key)
+
+
+def _gemini_text_sync(system_prompt: str, user_prompt: str, fast: bool = False) -> str:
+    client = _gemini_client()
+    if client is None:
+        raise RuntimeError("GEMINI_API_KEY not configured.")
+    settings = get_settings()
+    model = settings.gemini_fast_model if fast else settings.gemini_model
+    interaction = client.interactions.create(
+        model=model,
+        system_instruction=system_prompt,
+        input=user_prompt,
+    )
+    return strip_think_tags((interaction.output_text or "").strip())
+
+
+def _is_rate_limit_error(exc: Exception) -> bool:
+    msg = str(exc).lower()
+    return "429" in msg or "rate_limit" in msg or "too many requests" in msg
+
+
 def _record_timing(state: AgentState, node_name: str, start_ts: float) -> dict[str, float]:
     timings = dict(state.get("timings_ms") or {})
     elapsed = round((time.perf_counter() - start_ts) * 1000, 1)
@@ -158,41 +187,35 @@ async def router_node(state: AgentState) -> dict[str, Any]:
     }
 
 
+def _extract_sql_text(raw: str) -> str:
+    """Strip <think> tags and markdown code fences to recover a clean SQL statement."""
+    text = strip_think_tags(raw).strip()
+    if "```" in text:
+        import re as _re
+
+        m = _re.search(r"```(?:sql)?\s*(.*?)```", text, flags=_re.DOTALL | _re.IGNORECASE)
+        if m:
+            text = m.group(1).strip()
+    return text.strip().rstrip(";").strip()
+
+
 async def sql_query_node(state: AgentState) -> dict[str, Any]:
-    """Generate and execute a read-only DuckDB SQL query over indexed Excel/CSV sheets."""
+    """Generate and execute a read-only DuckDB SQL query with 1-shot self-correction retry."""
     t0 = time.perf_counter()
     tabular = get_tabular_store()
     doc_ids = state.get("doc_ids")
-    schema = await asyncio.to_thread(tabular.get_schema_summary, doc_ids)
+    tables = await asyncio.to_thread(tabular.list_tables, doc_ids)
 
-    if not schema:
-        return {
-            "route": "vectorstore",
-            "has_relevant_docs": False,
-            "retrieved_docs": [],
-            "citations": [],
-            "timings_ms": _record_timing(state, "sql_query", t0),
-        }
-
-    try:
-        planner = _fast_llm().with_structured_output(SqlQueryDecision)
-        decision: SqlQueryDecision = await planner.ainvoke(
-            [
-                SystemMessage(content=SQL_SYSTEM_PROMPT),
-                HumanMessage(content=f"Schemas:\n{schema}\n\nQuestion: {state['original_query']}"),
-            ]
-        )
-        res = await asyncio.to_thread(tabular.run_sql_query, decision.sql)
-        content = (
-            f"SQL executed on spreadsheet data:\n```sql\n{res['sql']}\n```\n\n"
-            f"Result ({res['row_count']} row(s)):\n{res['markdown']}"
-        )
+    # 0) Fast deterministic metadata path for column position / count / row count questions (100% exact, 0ms)
+    meta_hit = await asyncio.to_thread(tabular.try_exact_metadata_answer, state["original_query"], doc_ids)
+    if meta_hit is not None:
         docs_payload = [
             {
-                "content": content,
+                "content": meta_hit["content"],
                 "metadata": {
-                    "source": "DuckDB SQL Query",
-                    "source_type": "document",
+                    "doc_id": meta_hit["doc_id"],
+                    "source": meta_hit["source"],
+                    "source_type": "file",
                     "chunk_type": "table",
                 },
                 "score": 1.0,
@@ -205,8 +228,10 @@ async def sql_query_node(state: AgentState) -> dict[str, Any]:
             "citations": _build_citations(docs_payload),
             "timings_ms": _record_timing(state, "sql_query", t0),
         }
-    except Exception as exc:
-        logger.warning("SQL query node failed, falling back to vectorstore: %s", exc)
+
+    schema = await asyncio.to_thread(tabular.get_schema_summary, doc_ids, state["original_query"])
+
+    if not schema:
         return {
             "route": "vectorstore",
             "has_relevant_docs": False,
@@ -214,6 +239,93 @@ async def sql_query_node(state: AgentState) -> dict[str, Any]:
             "citations": [],
             "timings_ms": _record_timing(state, "sql_query", t0),
         }
+
+    # Plain-text SQL generation avoids Groq tool-calling validation errors (e.g. "attempted to call tool 'json'")
+    base_user_prompt = (
+        f"Schemas:\n{schema}\n\n"
+        f"Question: {state['original_query']}\n\n"
+        "Return ONLY the raw DuckDB SQL query (no markdown fences, no explanation)."
+    )
+
+    last_sql = ""
+    last_err: Exception | None = None
+    for attempt in range(2):
+        try:
+            prompt = (
+                base_user_prompt
+                if attempt == 0
+                else (
+                    f"{base_user_prompt}\n\n"
+                    f"Previous SQL failed:\n{last_sql}\n"
+                    f"DuckDB Error: {last_err}\n"
+                    "Fix the SQL query using ONLY the exact double-quoted table and column names from the schema."
+                )
+            )
+            try:
+                resp = await _chat_llm().ainvoke(
+                    [SystemMessage(content=SQL_SYSTEM_PROMPT), HumanMessage(content=prompt)]
+                )
+                raw_sql = resp.content if isinstance(resp.content, str) else str(resp.content)
+            except Exception as llm_exc:
+                if _gemini_client() is not None:
+                    raw_sql = await asyncio.to_thread(_gemini_text_sync, SQL_SYSTEM_PROMPT, prompt, False)
+                else:
+                    raise llm_exc
+            last_sql = _extract_sql_text(raw_sql)
+            res = await asyncio.to_thread(tabular.run_sql_query, last_sql)
+
+            # Identify matching source filename(s) for proper citations
+            matched_sources = [
+                f"{t['source']} ({t['sheet_name']})"
+                for t in tables
+                if t["table_name"].lower() in res["sql"].lower()
+            ]
+            if not matched_sources and len(tables) == 1:
+                matched_sources = [f"{tables[0]['source']} ({tables[0]['sheet_name']})"]
+            source_label = ", ".join(matched_sources[:2]) if matched_sources else "Spreadsheet SQL Query"
+            matched_doc_id = next(
+                (t["doc_id"] for t in tables if t["table_name"].lower() in res["sql"].lower()),
+                tables[0]["doc_id"] if tables else "",
+            )
+
+            trunc_note = " (showing first 200 rows)" if res.get("truncated") else ""
+            result_body = res.get("exact_text") or res["markdown"]
+            content = (
+                f"Source: {source_label}\n"
+                f"SQL executed on spreadsheet data:\n```sql\n{res['sql']}\n```\n\n"
+                f"Result ({res['row_count']} row(s){trunc_note}):\n{result_body}"
+            )
+            docs_payload = [
+                {
+                    "content": content,
+                    "metadata": {
+                        "doc_id": matched_doc_id,
+                        "source": source_label,
+                        "source_type": "file",
+                        "chunk_type": "table",
+                    },
+                    "score": 1.0,
+                }
+            ]
+            return {
+                "route": "sql_query",
+                "has_relevant_docs": True,
+                "retrieved_docs": docs_payload,
+                "citations": _build_citations(docs_payload),
+                "timings_ms": _record_timing(state, "sql_query", t0),
+            }
+        except Exception as exc:
+            last_err = exc
+            logger.warning("SQL attempt %d failed (%s): %s", attempt + 1, last_sql[:120], exc)
+
+    logger.warning("SQL query node exhausted retries, falling back to vectorstore: %s", last_err)
+    return {
+        "route": "vectorstore",
+        "has_relevant_docs": False,
+        "retrieved_docs": [],
+        "citations": [],
+        "timings_ms": _record_timing(state, "sql_query", t0),
+    }
 
 
 async def retrieve_node(state: AgentState) -> dict[str, Any]:
@@ -304,8 +416,17 @@ async def rewrite_query_node(state: AgentState) -> dict[str, Any]:
         raw = resp.content if isinstance(resp.content, str) else str(resp.content)
         new_query = strip_think_tags(raw)
     except Exception as exc:
-        logger.warning("Query rewrite failed: %s", exc)
-        new_query = state["query"]
+        if _is_rate_limit_error(exc) and _gemini_client() is not None:
+            try:
+                new_query = await asyncio.to_thread(
+                    _gemini_text_sync, REWRITER_SYSTEM_PROMPT, state["query"], True
+                )
+            except Exception as gem_exc:
+                logger.warning("Gemini rewrite fallback failed: %s", gem_exc)
+                new_query = state["query"]
+        else:
+            logger.warning("Query rewrite failed: %s", exc)
+            new_query = state["query"]
 
     return {
         "query": new_query or state["query"],
@@ -392,12 +513,22 @@ async def generate_node(state: AgentState) -> dict[str, Any]:
     if len(history) > settings.max_history_messages:
         history = history[-settings.max_history_messages :]
 
-    system_msg = SystemMessage(
-        content=f"{GENERATOR_SYSTEM_PROMPT}\n\n### Context\n{context_text}"
-    )
-    response = await _chat_llm().ainvoke([system_msg, *history])
-    raw_content = response.content if isinstance(response.content, str) else str(response.content)
-    cleaned = strip_think_tags(raw_content)
+    full_system = f"{GENERATOR_SYSTEM_PROMPT}\n\n### Context\n{context_text}"
+    system_msg = SystemMessage(content=full_system)
+    try:
+        response = await _chat_llm().ainvoke([system_msg, *history])
+        raw_content = response.content if isinstance(response.content, str) else str(response.content)
+        cleaned = strip_think_tags(raw_content)
+    except Exception as exc:
+        if _gemini_client() is not None:
+            logger.warning("Groq generation failed (%s); falling back to Gemini.", str(exc)[:120])
+            convo = "\n\n".join(
+                f"{'User' if isinstance(m, HumanMessage) else 'Assistant'}: {m.content}"
+                for m in history
+            )
+            cleaned = await asyncio.to_thread(_gemini_text_sync, full_system, convo, False)
+        else:
+            raise
 
     return {
         "messages": [AIMessage(content=cleaned)],

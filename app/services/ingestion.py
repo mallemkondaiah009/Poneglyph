@@ -6,6 +6,7 @@ import json
 import logging
 import uuid
 from datetime import datetime, timezone
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Optional
 import httpx
@@ -30,6 +31,7 @@ SUPPORTED_EXTENSIONS = IMAGE_EXTENSIONS | HTML_EXTENSIONS | DOCLING_EXTENSIONS |
 # Ephemeral cache of active jobs + in-process SSE subscribers (SQLite is the source of truth)
 INGEST_JOBS: dict[str, IngestJobResponse] = {}
 _JOB_SUBSCRIBERS: dict[str, set[tuple[asyncio.AbstractEventLoop, asyncio.Queue]]] = {}
+_JOB_LAST_WRITE: dict[str, tuple[str, float]] = {}  # job_id -> (status, monotonic_ts)
 
 
 def _now_iso() -> str:
@@ -52,11 +54,21 @@ def _notify_subscribers(job: IngestJobResponse) -> None:
 
 
 def _persist_and_notify(job: IngestJobResponse) -> None:
-    try:
-        get_job_store().save_job(job)
-    except Exception as exc:
-        logger.warning("Failed to persist job %s to SQLite: %s", job.job_id, exc)
+    import time as _time
+
     _notify_subscribers(job)
+    # Always persist status transitions & terminal states; throttle rapid mid-stage ticks (>=250ms)
+    now_m = _time.monotonic()
+    last_status, last_ts = _JOB_LAST_WRITE.get(job.job_id, ("", 0.0))
+    is_terminal = job.status in ("completed", "failed")
+    if is_terminal or job.status != last_status or (now_m - last_ts) >= 0.25:
+        try:
+            get_job_store().save_job(job)
+            _JOB_LAST_WRITE[job.job_id] = (job.status, now_m)
+            if is_terminal:
+                _JOB_LAST_WRITE.pop(job.job_id, None)
+        except Exception as exc:
+            logger.warning("Failed to persist job %s to SQLite: %s", job.job_id, exc)
 
 
 def get_job(job_id: str) -> Optional[IngestJobResponse]:
@@ -97,6 +109,10 @@ def create_job(source: str) -> IngestJobResponse:
     )
     INGEST_JOBS[job.job_id] = job
     _persist_and_notify(job)
+    try:
+        get_job_store().prune_old_jobs(keep=100)
+    except Exception:
+        pass
     return job
 
 
@@ -220,11 +236,27 @@ def _load_parse_cache(file_hash: str) -> Optional[dict[str, Any]]:
         return None
 
 
-def _extract_docling_items(file_path: Path, doc_id: str, source_name: str):
-    """Run Docling conversion synchronously, extracting Markdown, tables (+ PNGs), and figures (+ PNGs)."""
+@lru_cache
+def _get_docling_converter():
+    """Singleton DocumentConverter so Heron layout + TableFormer models stay warm in RAM across uploads."""
     from docling.datamodel.base_models import InputFormat
     from docling.datamodel.pipeline_options import PdfPipelineOptions
     from docling.document_converter import DocumentConverter, PdfFormatOption
+
+    pdf_options = PdfPipelineOptions()
+    pdf_options.generate_picture_images = True
+    pdf_options.generate_table_images = True
+    pdf_options.images_scale = 2.0
+
+    return DocumentConverter(
+        format_options={
+            InputFormat.PDF: PdfFormatOption(pipeline_options=pdf_options),
+        }
+    )
+
+
+def _extract_docling_items(file_path: Path, doc_id: str, source_name: str):
+    """Run Docling conversion synchronously using the cached converter, extracting Markdown, tables (+ PNGs), and figures (+ PNGs)."""
     from docling_core.types.doc import PictureItem, TableItem
 
     settings = get_settings()
@@ -237,16 +269,7 @@ def _extract_docling_items(file_path: Path, doc_id: str, source_name: str):
             unlocked_temp = unlocked
 
     try:
-        pdf_options = PdfPipelineOptions()
-        pdf_options.generate_picture_images = True
-        pdf_options.generate_table_images = True
-        pdf_options.images_scale = 2.0
-
-        converter = DocumentConverter(
-            format_options={
-                InputFormat.PDF: PdfFormatOption(pipeline_options=pdf_options),
-            }
-        )
+        converter = _get_docling_converter()
         conv_res = converter.convert(target_path)
         doc = conv_res.document
 
@@ -618,60 +641,94 @@ async def process_file_job(
                 status="done",
             )
 
-            # 1. Table chunks (+ pixel-perfect PNG snapshots + ONE AI summary per unique table)
-            for idx_t, tbl in enumerate(tables, start=1):
-                md_table = tbl["markdown"]
-                page_no = tbl.get("page")
-                tbl_img_url = tbl.get("table_image_url")
-                tbl_label = tbl.get("label", f"Table {idx_t}")
-                hint = (
-                    f"{original_filename} ({tbl_label}, page {page_no})"
-                    if page_no
-                    else f"{original_filename} ({tbl_label})"
-                )
-                split_tables = _split_markdown_table(md_table, settings.chunk_size * 2)
-                pct = 45 + int((idx_t / max(len(tables), 1)) * 18)
-                _update_job(job_id, status="captioning", progress=pct, stage=f"Chunking {tbl_label} ({idx_t}/{len(tables)})...")
-                _push_event(
-                    job_id,
-                    f"Processing {tbl_label}",
-                    f"p.{page_no or '?'} · {len(split_tables)} chunk(s) + PNG snapshot",
-                )
-                table_summary = ""
-                if split_tables:
-                    table_summary = await generate_ai_chunk_summary(
-                        md_table, chunk_type="table", context_hint=hint
-                    )
-                for tbl_chunk in split_tables:
-                    _append_chunk(
-                        tbl_chunk,
-                        chunk_type="table",
-                        page=page_no,
-                        table_image_url=tbl_img_url,
-                        ai_summary=table_summary,
-                    )
-                _push_preview(job_id, "table", md_table, page=page_no, table_image_url=tbl_img_url)
+            # 1. Table chunks (+ pixel-perfect PNG snapshots + bounded concurrent AI summaries)
+            if tables:
+                tbl_sem = asyncio.Semaphore(4)
+                tbl_done = 0
 
-            # 2. Image / Figure chunks via Groq Vision (with RapidOCR fallback)
+                async def _summarize_table(idx_t: int, tbl: dict[str, Any]) -> str:
+                    nonlocal tbl_done
+                    page_no = tbl.get("page")
+                    tbl_label = tbl.get("label", f"Table {idx_t}")
+                    hint = (
+                        f"{original_filename} ({tbl_label}, page {page_no})"
+                        if page_no
+                        else f"{original_filename} ({tbl_label})"
+                    )
+                    async with tbl_sem:
+                        summary = await generate_ai_chunk_summary(
+                            tbl["markdown"], chunk_type="table", context_hint=hint
+                        )
+                    tbl_done += 1
+                    pct = 45 + int((tbl_done / max(len(tables), 1)) * 18)
+                    _update_job(job_id, status="captioning", progress=pct, stage=f"Summarizing tables ({tbl_done}/{len(tables)})...")
+                    return summary
+
+                _update_job(job_id, status="captioning", progress=45, stage=f"Processing {len(tables)} table(s)...")
+                table_summaries = await asyncio.gather(
+                    *[_summarize_table(i, t) for i, t in enumerate(tables, start=1)]
+                )
+                for idx_t, (tbl, table_summary) in enumerate(zip(tables, table_summaries), start=1):
+                    md_table = tbl["markdown"]
+                    page_no = tbl.get("page")
+                    tbl_img_url = tbl.get("table_image_url")
+                    tbl_label = tbl.get("label", f"Table {idx_t}")
+                    split_tables = _split_markdown_table(md_table, settings.chunk_size * 2)
+                    _push_event(
+                        job_id,
+                        f"Processing {tbl_label}",
+                        f"p.{page_no or '?'} · {len(split_tables)} chunk(s) + PNG snapshot",
+                        status="done",
+                    )
+                    for tbl_chunk in split_tables:
+                        _append_chunk(
+                            tbl_chunk,
+                            chunk_type="table",
+                            page=page_no,
+                            table_image_url=tbl_img_url,
+                            ai_summary=table_summary,
+                        )
+                    _push_preview(job_id, "table", md_table, page=page_no, table_image_url=tbl_img_url)
+
+            # 2. Image / Figure chunks via bounded concurrent Vision OCR (Gemini -> Groq -> RapidOCR)
             if image_tasks:
-                for idx_i, img_info in enumerate(image_tasks, start=1):
+                img_sem = asyncio.Semaphore(4)
+                img_done = 0
+
+                async def _ocr_image(idx_i: int, img_info: dict[str, Any]) -> tuple[dict[str, Any], str, str]:
+                    nonlocal img_done
                     img_path = Path(img_info["path"])
-                    img_url = img_info["image_url"]
                     page_no = img_info.get("page")
                     label = img_info.get("label", f"Figure {idx_i}")
                     hint = f"{original_filename} ({label}, page {page_no})" if page_no else f"{original_filename} ({label})"
-                    pct = 63 + int((idx_i / max(len(image_tasks), 1)) * 17)
+                    async with img_sem:
+                        caption = await describe_image_with_groq(img_path, context_hint=hint)
+                        summary = await generate_ai_chunk_summary(
+                            caption, chunk_type="image", context_hint=hint
+                        )
+                    img_done += 1
+                    pct = 63 + int((img_done / max(len(image_tasks), 1)) * 17)
                     _update_job(
                         job_id,
                         status="captioning",
                         progress=pct,
-                        stage=f"OCR {label} ({idx_i}/{len(image_tasks)})...",
+                        stage=f"OCR figures ({img_done}/{len(image_tasks)})...",
                     )
-                    _push_event(job_id, f"OCR & captioning {label}", f"p.{page_no or '?'}")
-                    caption = await describe_image_with_groq(img_path, context_hint=hint)
-                    summary = await generate_ai_chunk_summary(
-                        caption, chunk_type="image", context_hint=hint
-                    )
+                    _push_event(job_id, f"OCR & captioning {label}", f"p.{page_no or '?'}", status="done")
+                    return img_info, caption, summary
+
+                _update_job(
+                    job_id,
+                    status="captioning",
+                    progress=63,
+                    stage=f"OCR {len(image_tasks)} figure(s) in parallel...",
+                )
+                ocr_results = await asyncio.gather(
+                    *[_ocr_image(i, info) for i, info in enumerate(image_tasks, start=1)]
+                )
+                for img_info, caption, summary in ocr_results:
+                    img_url = img_info["image_url"]
+                    page_no = img_info.get("page")
                     _append_chunk(
                         caption,
                         chunk_type="image",
@@ -1029,60 +1086,80 @@ async def process_url_job(
                     if pc_items:
                         _push_preview(job_id, "text", pc_items[0]["content"], page=p_idx)
 
-            # 2) Download & OCR/caption ALL unique web images across all crawled pages
+            # 2) Download & OCR/caption ALL unique web images concurrently (bounded Semaphore(4))
             if candidate_images:
                 seen_img_hashes: set[str] = set()
                 total_candidates = len(candidate_images)
+                web_sem = asyncio.Semaphore(4)
+                done_count = 0
+                accepted_paths: list[tuple[int, dict[str, Any], str, Path]] = []
+
                 _update_job(
                     job_id,
                     status="captioning",
                     progress=58,
-                    stage=f"Analyzing {total_candidates} unique image(s) across {len(pages)} page(s)...",
+                    stage=f"Downloading & analyzing {total_candidates} unique image(s)...",
                 )
-                for c_idx, img_meta in enumerate(candidate_images, start=1):
-                    if image_count >= effective_max_images:
-                        break
-                    img_idx = image_count + 1
-                    img_filename = f"{doc_id}_web_{img_idx}.png"
-                    dest = settings.images_dir / img_filename
-                    saved = await download_web_image(client, img_meta["url"], dest)
-                    if saved is None:
-                        continue
 
-                    # Deduplicate identical image bytes shared across pages (e.g. banners/logos)
+                # Fast parallel download + SHA-256 byte dedup first
+                async def _dl_one(c_idx: int, img_meta: dict[str, Any]):
+                    temp_name = f"{doc_id}_web_{c_idx}.png"
+                    dest = settings.images_dir / temp_name
+                    async with web_sem:
+                        saved = await download_web_image(client, img_meta["url"], dest)
+                    if saved is None:
+                        return None
                     try:
                         img_hash = _sha256_bytes(saved.read_bytes())
-                        if img_hash in seen_img_hashes:
-                            saved.unlink(missing_ok=True)
-                            continue
-                        seen_img_hashes.add(img_hash)
                     except OSError:
-                        pass
+                        return None
+                    return c_idx, img_meta, temp_name, saved, img_hash
 
-                    pct = 58 + int((c_idx / max(1, total_candidates)) * 28)
+                dl_results = await asyncio.gather(
+                    *[_dl_one(i, m) for i, m in enumerate(candidate_images, start=1)]
+                )
+                for res in dl_results:
+                    if res is None:
+                        continue
+                    c_idx, img_meta, temp_name, saved, img_hash = res
+                    if img_hash in seen_img_hashes or len(accepted_paths) >= effective_max_images:
+                        saved.unlink(missing_ok=True)
+                        continue
+                    seen_img_hashes.add(img_hash)
+                    accepted_paths.append((len(accepted_paths) + 1, img_meta, temp_name, saved))
+
+                # Parallel Vision OCR across unique images
+                async def _ocr_web_one(img_idx: int, img_meta: dict[str, Any], img_filename: str, saved: Path):
+                    nonlocal done_count
+                    async with web_sem:
+                        try:
+                            ocr_text = await describe_image_with_groq(saved)
+                        except Exception as exc:
+                            logger.warning("Image OCR skipped for %s: %s", img_meta["url"], exc)
+                            ocr_text = img_meta["alt"] or img_meta["caption"] or ""
+                    done_count += 1
+                    pct = 62 + int((done_count / max(1, len(accepted_paths))) * 24)
                     _update_job(
                         job_id,
-                        images_found=img_idx,
+                        images_found=done_count,
                         progress=min(86, pct),
-                        stage=f"OCR & captioning image {img_idx} ({c_idx}/{total_candidates})...",
+                        stage=f"OCR images ({done_count}/{len(accepted_paths)})...",
                     )
                     _push_event(
                         job_id,
                         f"OCR & captioning Image {img_idx}",
                         img_meta["alt"][:40] or img_meta["page_title"][:40],
-                        status="running",
+                        status="done",
                     )
+                    return img_idx, img_meta, img_filename, saved, ocr_text
 
-                    try:
-                        ocr_text = await describe_image_with_groq(saved)
-                    except Exception as exc:
-                        logger.warning("Image OCR skipped for %s: %s", img_meta["url"], exc)
-                        ocr_text = img_meta["alt"] or img_meta["caption"] or ""
-
+                ocr_web_results = await asyncio.gather(
+                    *[_ocr_web_one(idx, meta, fname, path) for idx, meta, fname, path in accepted_paths]
+                )
+                for img_idx, img_meta, img_filename, saved, ocr_text in ocr_web_results:
                     if not ocr_text.strip() and not img_meta["alt"] and not img_meta["caption"]:
                         saved.unlink(missing_ok=True)
                         continue
-
                     image_url_rel = f"/data/images/{img_filename}"
                     cid = f"{doc_id}_{len(chunks)}"
                     label_parts = [f"[Image {img_idx} from {img_meta['page_title']} ({img_meta['page_url']})]"]
@@ -1093,7 +1170,6 @@ async def process_url_job(
                     if ocr_text.strip():
                         label_parts.append(f"\n{ocr_text.strip()}")
                     content = "\n".join(label_parts)
-
                     chunks.append(
                         Document(
                             page_content=content,

@@ -18,6 +18,11 @@ class Settings(BaseSettings):
     groq_fast_model: str = "openai/gpt-oss-20b"
     groq_vision_model: str = "meta-llama/llama-4-scout-17b-16e-instruct"
 
+    # Gemini API (optional — used for high-accuracy Vision OCR & fallback)
+    gemini_api_key: str = ""
+    gemini_model: str = "gemini-3.6-flash"
+    gemini_fast_model: str = "gemini-3.5-flash-lite"
+
     # Embeddings & Reranker
     embedding_model: str = "BAAI/bge-small-en-v1.5"
     reranker_provider: str = "flashrank"  # flashrank | bge | none
